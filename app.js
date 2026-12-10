@@ -55,12 +55,24 @@ const tabs = [
 ];
 const emptyPanels = {
   output: "RomanC workspace ready.\nSelect Analyze to preview tokens from the active source file.",
-  terminal: "Execution requires the compiler backend.",
+  terminal: "Run a compiled program to view its output.",
   problems: "Run Analyze to check for unrecognized characters.",
   tokens: "Run Analyze to inspect the token stream.",
+  ast: "Run Analyze to inspect the Abstract Syntax Tree (AST).",
+  symbols: "Run Analyze to inspect the Symbol Table.",
+  intermediate: "Compile to generate three-address code.",
+  optimized: "Compile to inspect optimized code.",
+  assembly: "Compile to generate target pseudo-assembly.",
 };
 let panels = { ...emptyPanels };
 let activeTab = "output";
+let verifiedAst = null;
+let lastAst = null;
+let lastParseInfo = null;
+let lastSymbols = [];
+let editorFontSize = 13;
+let constantFolding = readStorage("romanc-constant-folding", true);
+let debugState = { steps: [], index: 0, env: {}, output: [] };
 const keywords = new Set(["adad", "agar", "warna", "likho"]);
 const pattern = /(?<comment>\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(?<string>"(?:\\[^\r\n]|[^"\\\r\n])*")|(?<number>\d+(?:\.\d+)?)|(?<identifier>[A-Za-z_]\w*)|(?<operator>==|!=|<=|>=|&&|\|\||[=+\-*/%<>!])|(?<delimiter>[()[\]{},;])|(?<space>\s+)|(?<invalid>[\s\S])/g;
 
@@ -164,12 +176,16 @@ function addFile(filename, contents) {
 function switchTab(id) {
   activeTab = id;
   for (const button of $("console-tabs").children) {
+    if (!button.id.startsWith("tab-")) continue;
     const selected = button.id === "tab-" + id;
     button.setAttribute("aria-selected", String(selected));
     button.tabIndex = selected ? 0 : -1;
   }
   $("console-content").setAttribute("aria-labelledby", "tab-" + id);
-  $("console-output").textContent = panels[id] ?? "This phase requires the compiler backend.";
+  const showVisualAst = id === "ast" && lastAst !== null;
+  $("console-output").hidden = showVisualAst;
+  $("ast-visual").hidden = !showVisualAst;
+  if (!showVisualAst) $("console-output").textContent = panels[id] ?? "This phase requires the compiler backend.";
   $("console-content").scrollTop = 0;
   $("console-content").scrollLeft = 0;
 }
@@ -182,13 +198,753 @@ function setAnalysis(status, state, summary = status) {
   $("status-analysis").textContent = summary;
 }
 
+function setSyntaxAnalysis(status, state) {
+  $("syntax-status").textContent = status;
+  $("syntax-status").dataset.state = state;
+}
+
+function setSemanticAnalysis(status, state) {
+  $("semantic-status").textContent = status;
+  $("semantic-status").dataset.state = state;
+}
+
+function analyzeSemantics(ast) {
+  const entries = [];
+  const fail = (node, message) => {
+    const error = new Error(message);
+    error.offset = node.offset ?? 0;
+    throw error;
+  };
+  const resolve = (scope, name) => {
+    for (let current = scope; current; current = current.parent) {
+      if (current.symbols.has(name)) return current.symbols.get(name);
+    }
+    return null;
+  };
+  const checkExpression = (node, scope) => {
+    if (node.type === "Identifier" && !resolve(scope, node.name)) {
+      fail(node, 'Variable "' + node.name + '" is used before declaration.');
+    }
+    node.children.forEach((child) => checkExpression(child, scope));
+  };
+  const checkStatements = (statements, scope) => {
+    for (const statement of statements) {
+      if (statement.type === "VariableDeclaration") {
+        const [identifier, initializer] = statement.children;
+        if (scope.symbols.has(identifier.name)) {
+          fail(identifier, 'Variable "' + identifier.name + '" is redeclared in the same scope.');
+        }
+        if (initializer.type === "Literal" && initializer.value.startsWith('"')) {
+          fail(initializer, 'Variable "' + identifier.name + '" of type adad cannot be initialized with a string literal.');
+        }
+        checkExpression(initializer, scope);
+        const entry = { name: identifier.name, type: "adad", scope: scope.name, status: "Initialized" };
+        scope.symbols.set(identifier.name, entry);
+        entries.push(entry);
+      } else if (statement.type === "Assignment") {
+        const [identifier, expression] = statement.children;
+        if (!resolve(scope, identifier.name)) {
+          fail(identifier, 'Variable "' + identifier.name + '" is assigned before declaration.');
+        }
+        if (expression.type === "Literal" && expression.value.startsWith('"')) {
+          fail(expression, 'Variable "' + identifier.name + '" of type adad cannot be assigned a string literal.');
+        }
+        checkExpression(expression, scope);
+      } else if (statement.type === "OutputStatement") {
+        checkExpression(statement.children[0], scope);
+      } else if (statement.type === "IfStatement") {
+        const [condition, ...blocks] = statement.children;
+        checkExpression(condition, scope);
+        for (const block of blocks) {
+          checkStatements(block.children, { parent: scope, name: "block", symbols: new Map() });
+        }
+      }
+    }
+  };
+
+  checkStatements(ast.children, { parent: null, name: "global", symbols: new Map() });
+  return entries;
+}
+
+function formatSymbolTable(entries) {
+  const columns = ["Name", "Type", "Scope", "Status"];
+  const rows = entries.map(({ name, type, scope, status }) => [name, type, scope, status]);
+  const widths = columns.map((column, index) => Math.max(column.length, ...rows.map((row) => row[index].length)));
+  const formatRow = (row) => row.map((value, index) => value.padEnd(widths[index])).join("  ").trimEnd();
+  return [formatRow(columns), widths.map((width) => "-".repeat(width)).join("  "), ...rows.map(formatRow)].join("\n");
+}
+
 function resetAnalysis() {
   panels = { ...emptyPanels };
+  verifiedAst = null;
+  lastAst = null;
+  lastParseInfo = null;
+  lastSymbols = [];
+  debugState = { steps: [], index: 0, env: {}, output: [] };
   setAnalysis("Pending", "pending", "Ready");
+  setSyntaxAnalysis("Pending", "pending");
+  setSemanticAnalysis("Pending", "pending");
+  $("syntax-metrics").textContent = "";
+  $("status-parser").textContent = "Parser: " + $("parser").value;
+  for (const id of ["icg-status", "opt-status", "target-status"]) {
+    $(id).textContent = "Pending";
+    $(id).dataset.state = "pending";
+  }
+  $("compile").disabled = true;
+  $("run").disabled = true;
+  $("step").disabled = true;
   switchTab(activeTab);
 }
 
+function parseTokensRecursiveDescent(tokens, trace) {
+  let position = 0;
+  const callStack = [];
+  const record = (action) => trace.push([
+    String(trace.length + 1),
+    callStack.join(" > ") || "parseProgram()",
+    tokens.slice(position).map(({ value }) => value).join(" ") || "$",
+    action,
+  ]);
+  const enter = (name) => { callStack.push(name); record("enter " + name); };
+  const leave = () => { const name = callStack.pop(); record("exit " + name); };
+  const current = () => tokens[position];
+  const fail = (message) => {
+    const token = current();
+    const error = new SyntaxError(message + (token ? "; found " + JSON.stringify(token.value) : "; found end of input"));
+    error.offset = token?.offset ?? source.value.length;
+    throw error;
+  };
+  const take = (value) => {
+    if (current()?.value !== value) fail("Expected " + JSON.stringify(value));
+    const token = tokens[position++];
+    record("match(" + token.value + ")");
+    return token;
+  };
+  const node = (type, properties = {}, children = []) => ({ type, ...properties, children });
+  const parsePrimary = () => {
+    enter("parseFactor()");
+    const token = current();
+    if (!token) fail("Expected an expression");
+    if (token.kind === "number" || token.kind === "string") {
+      position += 1;
+      record("match(" + token.value + ")");
+      const result = node("Literal", { value: token.value, offset: token.offset });
+      leave();
+      return result;
+    }
+    if (token.kind === "identifier") {
+      position += 1;
+      record("match(identifier " + token.value + ")");
+      const result = node("Identifier", { name: token.value, offset: token.offset });
+      leave();
+      return result;
+    }
+    if (token.value === "(") {
+      position += 1;
+      const expression = parseExpression();
+      take(")");
+      const result = node("ParenthesizedExpression", { offset: token.offset }, [expression]);
+      leave();
+      return result;
+    }
+    fail("Expected a number, string, identifier, or parenthesized expression");
+  };
+  const parseBinary = (next, operators) => {
+    let left = next();
+    while (operators.includes(current()?.value)) {
+      const operator = tokens[position++];
+      record("match(" + operator.value + ")");
+      const right = next();
+      left = node("BinaryExpression", { operator: operator.value, offset: operator.offset }, [left, right]);
+    }
+    return left;
+  };
+  const parseMultiplicative = () => { enter("parseTerm()"); const result = parseBinary(parsePrimary, ["*", "/", "%"]); leave(); return result; };
+  const parseAdditive = () => { enter("parseExpression()"); const result = parseBinary(parseMultiplicative, ["+", "-"]); leave(); return result; };
+  const parseComparison = () => { enter("parseComparison()"); const result = parseBinary(parseAdditive, ["==", "!=", "<", ">", "<=", ">="]); leave(); return result; };
+  const parseExpression = () => parseComparison();
+  const parseBlock = () => {
+    enter("parseBlock()");
+    const opening = take("{");
+    const statements = [];
+    while (current() && current().value !== "}") statements.push(parseStatement());
+    take("}");
+    const result = node("Block", { offset: opening.offset }, statements);
+    leave();
+    return result;
+  };
+  const parseStatement = () => {
+    const token = current();
+    if (!token) fail("Expected a statement");
+    if (token.value === "adad") {
+      enter("parseDeclaration()");
+      position += 1;
+      record("match(ADAD)");
+      if (current()?.kind !== "identifier") fail("Expected an identifier after \"adad\"");
+      const identifier = tokens[position++];
+      take("=");
+      const expression = parseExpression();
+      take(";");
+      const result = node("VariableDeclaration", { offset: token.offset }, [
+        node("Identifier", { name: identifier.value, offset: identifier.offset }), expression,
+      ]);
+      leave();
+      return result;
+    }
+    if (token.value === "agar") {
+      enter("parseIfStatement()");
+      position += 1;
+      record("match(AGAR)");
+      take("(");
+      const condition = parseExpression();
+      take(")");
+      const consequent = parseBlock();
+      const children = [condition, consequent];
+      if (current()?.value === "warna") {
+        position += 1;
+        children.push(parseBlock());
+      }
+      const result = node("IfStatement", { offset: token.offset }, children);
+      leave();
+      return result;
+    }
+    if (token.value === "likho") {
+      enter("parseOutput()");
+      position += 1;
+      record("match(LIKHO)");
+      take("(");
+      const expression = parseExpression();
+      take(")");
+      take(";");
+      const result = node("OutputStatement", { offset: token.offset }, [expression]);
+      leave();
+      return result;
+    }
+    if (token.kind === "identifier") {
+      enter("parseAssignment()");
+      position += 1;
+      record("match(identifier " + token.value + ")");
+      const identifier = token;
+      take("=");
+      const expression = parseExpression();
+      take(";");
+      const result = node("Assignment", { offset: token.offset }, [
+        node("Identifier", { name: identifier.value, offset: identifier.offset }), expression,
+      ]);
+      leave();
+      return result;
+    }
+    fail("Expected a declaration, assignment, conditional, or output statement");
+  };
+
+  enter("parseProgram()");
+  const statements = [];
+  while (position < tokens.length) statements.push(parseStatement());
+  const program = node("Program", {}, statements);
+  leave();
+  record("Accept");
+  return program;
+}
+
+function makeAstNode(type, properties = {}, children = []) {
+  return { type, ...properties, children };
+}
+
+function createRomanGrammar() {
+  const rules = [];
+  const add = (lhs, rhs, build) => rules.push({ lhs, rhs, build, label: lhs + " -> " + (rhs.length ? rhs.join(" ") : "epsilon") });
+  const fold = (left, pairs) => pairs.reduce((result, pair) => makeAstNode("BinaryExpression", { operator: pair.operator, offset: pair.offset }, [result, pair.right]), left);
+  add("Program", ["StmtList"], ([statements]) => makeAstNode("Program", {}, statements));
+  add("StmtList", ["Statement", "StmtList"], ([statement, rest]) => [statement, ...rest]);
+  add("StmtList", [], () => []);
+  add("Statement", ["Decl"], ([statement]) => statement);
+  add("Statement", ["Assignment"], ([statement]) => statement);
+  add("Statement", ["IfStmt"], ([statement]) => statement);
+  add("Statement", ["Output"], ([statement]) => statement);
+  add("Decl", ["adad", "$ID", "=", "Expr", ";"], (values) => makeAstNode("VariableDeclaration", { offset: values[0].offset }, [
+    makeAstNode("Identifier", { name: values[1].value, offset: values[1].offset }), values[3],
+  ]));
+  add("Assignment", ["$ID", "=", "Expr", ";"], (values) => makeAstNode("Assignment", { offset: values[0].offset }, [
+    makeAstNode("Identifier", { name: values[0].value, offset: values[0].offset }), values[2],
+  ]));
+  add("IfStmt", ["agar", "(", "Expr", ")", "Block", "ElseOpt"], (values) => makeAstNode("IfStatement", { offset: values[0].offset }, values[5] ? [values[2], values[4], values[5]] : [values[2], values[4]]));
+  add("ElseOpt", ["warna", "Block"], ([, block]) => block);
+  add("ElseOpt", [], () => null);
+  add("Block", ["{", "StmtList", "}"], (values) => makeAstNode("Block", { offset: values[0].offset }, values[1]));
+  add("Output", ["likho", "(", "Expr", ")", ";"], (values) => makeAstNode("OutputStatement", { offset: values[0].offset }, [values[2]]));
+  add("Expr", ["AddExpr", "CompareTail"], ([left, tail]) => fold(left, tail));
+  for (const operator of ["==", "!=", "<", ">", "<=", ">="]) {
+    add("CompareTail", [operator, "AddExpr", "CompareTail"], (values) => [{ operator, right: values[1], offset: values[0].offset }, ...values[2]]);
+  }
+  add("CompareTail", [], () => []);
+  add("AddExpr", ["Term", "AddTail"], ([left, tail]) => fold(left, tail));
+  for (const operator of ["+", "-"]) {
+    add("AddTail", [operator, "Term", "AddTail"], (values) => [{ operator, right: values[1], offset: values[0].offset }, ...values[2]]);
+  }
+  add("AddTail", [], () => []);
+  add("Term", ["Factor", "MulTail"], ([left, tail]) => fold(left, tail));
+  for (const operator of ["*", "/", "%"]) {
+    add("MulTail", [operator, "Factor", "MulTail"], (values) => [{ operator, right: values[1], offset: values[0].offset }, ...values[2]]);
+  }
+  add("MulTail", [], () => []);
+  add("Factor", ["$NUM"], ([token]) => makeAstNode("Literal", { value: token.value, offset: token.offset }));
+  add("Factor", ["$STR"], ([token]) => makeAstNode("Literal", { value: token.value, offset: token.offset }));
+  add("Factor", ["$ID"], ([token]) => makeAstNode("Identifier", { name: token.value, offset: token.offset }));
+  add("Factor", ["(", "Expr", ")"], (values) => makeAstNode("ParenthesizedExpression", { offset: values[0].offset }, [values[1]]));
+
+  const nonterminals = new Set(rules.map(({ lhs }) => lhs));
+  const terminals = new Set(rules.flatMap(({ rhs }) => rhs.filter((symbol) => !nonterminals.has(symbol))));
+  terminals.add("$");
+  const first = new Map(Array.from(nonterminals, (symbol) => [symbol, new Set()]));
+  const follow = new Map(Array.from(nonterminals, (symbol) => [symbol, new Set()]));
+  const firstSequence = (sequence) => {
+    const result = new Set();
+    let nullable = true;
+    for (const symbol of sequence) {
+      if (terminals.has(symbol)) {
+        result.add(symbol);
+        nullable = false;
+        break;
+      }
+      const current = first.get(symbol) ?? new Set();
+      for (const item of current) if (item !== "epsilon") result.add(item);
+      if (!current.has("epsilon")) {
+        nullable = false;
+        break;
+      }
+    }
+    return { result, nullable };
+  };
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const rule of rules) {
+      const values = firstSequence(rule.rhs);
+      const target = first.get(rule.lhs);
+      for (const value of values.result) if (!target.has(value)) { target.add(value); changed = true; }
+      if (values.nullable && !target.has("epsilon")) { target.add("epsilon"); changed = true; }
+    }
+  }
+  follow.get("Program").add("$");
+  changed = true;
+  while (changed) {
+    changed = false;
+    for (const rule of rules) {
+      for (let index = 0; index < rule.rhs.length; index += 1) {
+        const symbol = rule.rhs[index];
+        if (!nonterminals.has(symbol)) continue;
+        const suffix = firstSequence(rule.rhs.slice(index + 1));
+        const target = follow.get(symbol);
+        for (const value of suffix.result) if (!target.has(value)) { target.add(value); changed = true; }
+        if (suffix.nullable) {
+          for (const value of follow.get(rule.lhs)) if (!target.has(value)) { target.add(value); changed = true; }
+        }
+      }
+    }
+  }
+  return { rules, nonterminals, terminals, first, follow, firstSequence };
+}
+
+function parserTokenSymbol(token) {
+  if (!token) return "$";
+  if (token.kind === "identifier") return "$ID";
+  if (token.kind === "number") return "$NUM";
+  if (token.kind === "string") return "$STR";
+  return token.value;
+}
+
+function parserError(tokens, position, message = "Unexpected token") {
+  const token = tokens[position];
+  const error = new SyntaxError(message + (token ? "; found " + JSON.stringify(token.value) : "; found end of input"));
+  error.offset = token?.offset ?? source.value.length;
+  throw error;
+}
+
+function traceRow(trace, stack, tokens, position, action) {
+  trace.push([String(trace.length + 1), stack, tokens.slice(position).map(({ value }) => value).join(" ") || "$", action]);
+}
+
+function parseTokensLL1(tokens, grammar, trace) {
+  const table = new Map(Array.from(grammar.nonterminals, (symbol) => [symbol, new Map()]));
+  for (const rule of grammar.rules) {
+    const first = grammar.firstSequence(rule.rhs);
+    const lookaheads = new Set(first.result);
+    if (first.nullable) for (const item of grammar.follow.get(rule.lhs)) lookaheads.add(item);
+    for (const terminal of lookaheads) {
+      if (table.get(rule.lhs).has(terminal)) throw new Error("LL(1) conflict at " + rule.lhs + " / " + terminal);
+      table.get(rule.lhs).set(terminal, rule);
+    }
+  }
+  const stack = [
+    { type: "terminal", symbol: "$" },
+    { type: "symbol", symbol: "Program", parent: null, index: 0 },
+  ];
+  let position = 0;
+  let root = null;
+  while (stack.length) {
+    const entry = stack.pop();
+    if (entry.type === "reduce") {
+      const result = entry.rule.build(entry.frame.values);
+      if (entry.parent) entry.parent.values[entry.index] = result;
+      else root = result;
+      continue;
+    }
+    const lookahead = parserTokenSymbol(tokens[position]);
+    const displayStack = stack.slice().reverse().map(({ symbol, type }) => type === "reduce" ? "reduce" : symbol).concat(entry.symbol).join(" ");
+    if (entry.type === "terminal") {
+      if (entry.symbol === "$" && position === tokens.length) {
+        traceRow(trace, "$", tokens, position, "Accept");
+        break;
+      }
+      if (entry.symbol !== lookahead) parserError(tokens, position, "Expected " + entry.symbol);
+      const token = tokens[position++];
+      if (entry.parent) entry.parent.values[entry.index] = token;
+      traceRow(trace, displayStack, tokens, position - 1, "Match " + token.value);
+      continue;
+    }
+    const rule = table.get(entry.symbol)?.get(lookahead);
+    if (!rule) parserError(tokens, position, "No predictive production for " + entry.symbol);
+    traceRow(trace, displayStack, tokens, position, "Predict Production: " + rule.label);
+    const frame = { values: [] };
+    stack.push({ type: "reduce", rule, frame, parent: entry.parent, index: entry.index });
+    for (let index = rule.rhs.length - 1; index >= 0; index -= 1) {
+      const symbol = rule.rhs[index];
+      stack.push({ type: grammar.nonterminals.has(symbol) ? "symbol" : "terminal", symbol, parent: frame, index });
+    }
+  }
+  return { ast: root, trace, metrics: { steps: trace.length, states: 0, calls: 0, mode: "predictive table" } };
+}
+
+function parseTokensLR(tokens, grammar, parser, trace) {
+  const rules = [{ lhs: "S'", rhs: ["Program"], build: ([program]) => program, label: "S' -> Program" }, ...grammar.rules];
+  const nonterminals = new Set([...grammar.nonterminals, "S'"]);
+  const byLhs = new Map(Array.from(nonterminals, (symbol) => [symbol, []]));
+  rules.forEach((rule, id) => { rule.id = id; byLhs.get(rule.lhs).push(rule); });
+  const makeKey = (items, includeLookahead) => items.map(({ production, dot, lookahead }) => production + "/" + dot + (includeLookahead ? "/" + lookahead : "")).sort().join("|");
+  const nextSymbol = ({ production, dot }) => rules[production].rhs[dot];
+  const closeLR0 = (seed) => {
+    const items = new Map(seed.map((item) => [makeKey([item], false), item]));
+    const queue = [...items.values()];
+    for (let index = 0; index < queue.length; index += 1) {
+      const symbol = nextSymbol(queue[index]);
+      if (!nonterminals.has(symbol)) continue;
+      for (const rule of byLhs.get(symbol)) {
+        const item = { production: rule.id, dot: 0 };
+        const key = makeKey([item], false);
+        if (!items.has(key)) { items.set(key, item); queue.push(item); }
+      }
+    }
+    return [...items.values()];
+  };
+  const closeLR1 = (seed) => {
+    const items = new Map(seed.map((item) => [makeKey([item], true), item]));
+    const queue = [...items.values()];
+    for (let index = 0; index < queue.length; index += 1) {
+      const item = queue[index];
+      const symbol = nextSymbol(item);
+      if (!nonterminals.has(symbol)) continue;
+      const suffix = [...rules[item.production].rhs.slice(item.dot + 1), item.lookahead];
+      const lookaheads = grammar.firstSequence(suffix).result;
+      for (const rule of byLhs.get(symbol)) for (const lookahead of lookaheads) {
+        const child = { production: rule.id, dot: 0, lookahead };
+        const key = makeKey([child], true);
+        if (!items.has(key)) { items.set(key, child); queue.push(child); }
+      }
+    }
+    return [...items.values()];
+  };
+  const buildCollection = (canonical) => {
+    const close = canonical ? closeLR1 : closeLR0;
+    const initial = close(canonical ? [{ production: 0, dot: 0, lookahead: "$" }] : [{ production: 0, dot: 0 }]);
+    const states = [{ items: initial, transitions: new Map() }];
+    const stateByKey = new Map([[makeKey(initial, canonical), 0]]);
+    for (let stateIndex = 0; stateIndex < states.length; stateIndex += 1) {
+      const state = states[stateIndex];
+      const symbols = [...new Set(state.items.map(nextSymbol).filter(Boolean))].sort();
+      for (const symbol of symbols) {
+        const moved = state.items.filter((item) => nextSymbol(item) === symbol).map((item) => ({ ...item, dot: item.dot + 1 }));
+        const targetItems = close(moved);
+        const key = makeKey(targetItems, canonical);
+        let target = stateByKey.get(key);
+        if (target === undefined) {
+          target = states.length;
+          stateByKey.set(key, target);
+          states.push({ items: targetItems, transitions: new Map() });
+        }
+        state.transitions.set(symbol, target);
+      }
+    }
+    return states;
+  };
+  const mergeLALR = (canonicalStates) => {
+    const coreKey = (items) => [...new Set(items.map(({ production, dot }) => production + "/" + dot))].sort().join("|");
+    const merged = [];
+    const coreIndexes = new Map();
+    const canonicalToMerged = canonicalStates.map((state) => {
+      const key = coreKey(state.items);
+      if (!coreIndexes.has(key)) {
+        coreIndexes.set(key, merged.length);
+        merged.push({ items: [], transitions: new Map(), itemKeys: new Set() });
+      }
+      const index = coreIndexes.get(key);
+      for (const item of state.items) {
+        const itemKey = makeKey([item], true);
+        if (!merged[index].itemKeys.has(itemKey)) { merged[index].itemKeys.add(itemKey); merged[index].items.push(item); }
+      }
+      return index;
+    });
+    canonicalStates.forEach((state, index) => {
+      const from = canonicalToMerged[index];
+      for (const [symbol, target] of state.transitions) merged[from].transitions.set(symbol, canonicalToMerged[target]);
+    });
+    return merged;
+  };
+
+  const mode = parser === "CLR(1)" || parser === "LALR(1)";
+  let states = buildCollection(mode);
+  if (parser === "LALR(1)") states = mergeLALR(states);
+  const terminals = new Set([...grammar.terminals, "$", "$ID", "$NUM", "$STR"]);
+  const actions = states.map(() => new Map());
+  const conflicts = [];
+  const addAction = (state, terminal, action) => {
+    const previous = actions[state].get(terminal);
+    if (!previous) { actions[state].set(terminal, action); return; }
+    if (previous.type === action.type && previous.state === action.state && previous.production === action.production) return;
+    conflicts.push({ state, terminal });
+    if (previous.type === "accept" || action.type === "accept") { actions[state].set(terminal, previous.type === "accept" ? previous : action); return; }
+    if (previous.type === "shift" || action.type === "shift") {
+      if (parser === "LR(0)" || parser === "Shift-Reduce") actions[state].set(terminal, previous.type === "shift" ? previous : action);
+      return;
+    }
+    if (action.production < previous.production) actions[state].set(terminal, action);
+  };
+  states.forEach((state, stateIndex) => {
+    for (const [symbol, target] of state.transitions) {
+      if (terminals.has(symbol)) addAction(stateIndex, symbol, { type: "shift", state: target });
+    }
+    for (const item of state.items) {
+      const rule = rules[item.production];
+      if (item.dot !== rule.rhs.length) continue;
+      if (item.production === 0) { addAction(stateIndex, "$", { type: "accept" }); continue; }
+      const reductions = parser === "LR(0)" ? terminals : parser === "SLR(1)" || parser === "Shift-Reduce" ? grammar.follow.get(rule.lhs) : [item.lookahead];
+      for (const terminal of reductions) addAction(stateIndex, terminal, { type: "reduce", production: item.production });
+    }
+  });
+
+  const stateStack = [0];
+  const valueStack = [];
+  let position = 0;
+  let reductions = 0;
+  for (let safety = 0; safety < tokens.length * 40 + states.length * 10 + 100; safety += 1) {
+    const state = stateStack.at(-1);
+    const lookahead = parserTokenSymbol(tokens[position]);
+    const action = actions[state].get(lookahead);
+    const stackLabel = "States " + stateStack.join(" ") + " | Symbols " + valueStack.map((value) => value.type ?? value.value).join(" ");
+    if (!action) parserError(tokens, position, "No " + parser + " action in state " + state);
+    if (action.type === "shift") {
+      const token = tokens[position++];
+      valueStack.push(token);
+      stateStack.push(action.state);
+      traceRow(trace, stackLabel + " -> State " + action.state, tokens, position - 1, "Shift " + token.value);
+    } else if (action.type === "reduce") {
+      const rule = rules[action.production];
+      const values = rule.rhs.length ? valueStack.splice(-rule.rhs.length) : [];
+      if (rule.rhs.length) stateStack.splice(-rule.rhs.length);
+      const result = rule.build(values);
+      const target = states[stateStack.at(-1)].transitions.get(rule.lhs);
+      if (target === undefined) parserError(tokens, position, "Missing goto for " + rule.lhs);
+      valueStack.push(result);
+      stateStack.push(target);
+      reductions += 1;
+      traceRow(trace, "States " + stateStack.join(" ") + " | Symbols " + valueStack.map((value) => value.type ?? value.value).join(" "), tokens, position, "Reduce by Rule " + rule.label);
+    } else {
+      traceRow(trace, stackLabel, tokens, position, "Accept");
+      return { ast: valueStack.at(-1), trace, metrics: { steps: trace.length, states: states.length, calls: reductions, conflicts: conflicts.length, mode: parser === "CLR(1)" ? "canonical LR(1) lookahead" : parser === "LALR(1)" ? "merged LR(1) lookahead" : parser === "SLR(1)" ? "FOLLOW-set lookahead" : parser === "LR(0)" ? "compact LR(0) states" : "shift-reduce states" } };
+    }
+  }
+  parserError(tokens, position, "Parser step limit exceeded");
+}
+
+function parseTokensOperatorPrecedence(tokens, trace) {
+  let position = 0;
+  const take = (value) => {
+    if (tokens[position]?.value !== value) parserError(tokens, position, "Expected " + JSON.stringify(value));
+    return tokens[position++];
+  };
+  const precedence = { "==": 1, "!=": 1, "<": 1, ">": 1, "<=": 1, ">=": 1, "+": 2, "-": 2, "*": 3, "/": 3, "%": 3 };
+  const parseExpression = () => {
+    const values = [];
+    const operators = [];
+    let expectingValue = true;
+    const reduce = () => {
+      const operator = operators.pop();
+      const right = values.pop();
+      const left = values.pop();
+      if (!left || !right) parserError(tokens, position, "Missing operand for " + operator.value);
+      values.push(makeAstNode("BinaryExpression", { operator: operator.value, offset: operator.offset }, [left, right]));
+      traceRow(trace, "Operators " + operators.map(({ value }) => value).join(" ") + " | Values " + values.map(({ type }) => type).join(" "), tokens, position, "Reduce handle: E " + operator.value + " E -> E");
+    };
+    while (position < tokens.length) {
+      const token = tokens[position];
+      if (expectingValue) {
+        if (token.value === "(") {
+          operators.push(take("("));
+          traceRow(trace, "Operators " + operators.map(({ value }) => value).join(" "), tokens, position, "=· match (");
+        } else if (["number", "string", "identifier"].includes(token.kind)) {
+          position += 1;
+          values.push(token.kind === "identifier"
+            ? makeAstNode("Identifier", { name: token.value, offset: token.offset })
+            : makeAstNode("Literal", { value: token.value, offset: token.offset }));
+          expectingValue = false;
+          traceRow(trace, "Operators " + operators.map(({ value }) => value).join(" ") + " | Values " + values.map(({ type }) => type).join(" "), tokens, position - 1, "Shift operand " + token.value);
+        } else {
+          parserError(tokens, position, "Expected an operand");
+        }
+        continue;
+      }
+      if (token.value === ")") {
+        const open = operators.findLastIndex(({ value }) => value === "(");
+        if (open === -1) break;
+        while (operators.at(-1)?.value !== "(") {
+          traceRow(trace, "Operators " + operators.map(({ value }) => value).join(" "), tokens, position, "·> reduce before )");
+          reduce();
+        }
+        operators.pop();
+        position += 1;
+        traceRow(trace, "Operators " + operators.map(({ value }) => value).join(" "), tokens, position - 1, "=· match )");
+        continue;
+      }
+      if (!Object.hasOwn(precedence, token.value)) break;
+      while (operators.length && operators.at(-1).value !== "(") {
+        const top = operators.at(-1);
+        const relation = precedence[top.value] >= precedence[token.value] ? "·>" : "<·";
+        traceRow(trace, "Operators " + operators.map(({ value }) => value).join(" "), tokens, position, relation + " " + top.value + " / " + token.value);
+        if (relation === "<·") break;
+        reduce();
+      }
+      if (!operators.length || operators.at(-1).value === "(" || precedence[operators.at(-1).value] < precedence[token.value]) {
+        operators.push(token);
+        position += 1;
+        expectingValue = true;
+      }
+    }
+    if (expectingValue) parserError(tokens, position, "Expected an operand");
+    while (operators.length) {
+      if (operators.at(-1).value === "(") parserError(tokens, position, "Expected )");
+      traceRow(trace, "Operators " + operators.map(({ value }) => value).join(" "), tokens, position, "·> reduce remaining handle");
+      reduce();
+    }
+    return values[0];
+  };
+  const parseBlock = () => {
+    const opening = take("{");
+    const statements = parseStatements("}");
+    take("}");
+    return makeAstNode("Block", { offset: opening.offset }, statements);
+  };
+  const parseStatement = () => {
+    const token = tokens[position];
+    if (!token) parserError(tokens, position, "Expected a statement");
+    traceRow(trace, "Statement stack", tokens, position, "Read " + token.value + " statement");
+    if (token.value === "adad") {
+      position += 1;
+      const identifier = tokens[position++];
+      if (identifier?.kind !== "identifier") parserError(tokens, position - 1, "Expected an identifier");
+      take("=");
+      const expression = parseExpression();
+      take(";");
+      return makeAstNode("VariableDeclaration", { offset: token.offset }, [makeAstNode("Identifier", { name: identifier.value, offset: identifier.offset }), expression]);
+    }
+    if (token.value === "agar") {
+      position += 1;
+      take("(");
+      const condition = parseExpression();
+      take(")");
+      const children = [condition, parseBlock()];
+      if (tokens[position]?.value === "warna") { position += 1; children.push(parseBlock()); }
+      return makeAstNode("IfStatement", { offset: token.offset }, children);
+    }
+    if (token.value === "likho") {
+      position += 1;
+      take("(");
+      const expression = parseExpression();
+      take(")");
+      take(";");
+      return makeAstNode("OutputStatement", { offset: token.offset }, [expression]);
+    }
+    if (token.kind === "identifier") {
+      position += 1;
+      take("=");
+      const expression = parseExpression();
+      take(";");
+      return makeAstNode("Assignment", { offset: token.offset }, [makeAstNode("Identifier", { name: token.value, offset: token.offset }), expression]);
+    }
+    parserError(tokens, position, "Expected a RomanC statement");
+  };
+  const parseStatements = (until) => {
+    const statements = [];
+    while (position < tokens.length && tokens[position].value !== until) statements.push(parseStatement());
+    return statements;
+  };
+  const ast = makeAstNode("Program", {}, parseStatements(null));
+  if (position < tokens.length) parserError(tokens, position, "Unexpected trailing input");
+  return { ast, trace, metrics: { steps: trace.length, states: 0, calls: 0, mode: "operator-precedence relations" } };
+}
+
+function parseTokens(tokens, parser = $("parser").value) {
+  const trace = [];
+  let result;
+  try {
+    if (parser === "Recursive Descent") {
+      result = { ast: parseTokensRecursiveDescent(tokens, trace), trace, metrics: { steps: trace.length, states: 0, calls: trace.filter((row) => row[3].startsWith("enter ")).length, mode: "recursive call stack" } };
+    } else if (parser === "LL(1)") {
+      result = parseTokensLL1(tokens, createRomanGrammar(), trace);
+    } else if (parser === "Operator Precedence") {
+      result = parseTokensOperatorPrecedence(tokens, trace);
+    } else {
+      result = parseTokensLR(tokens, createRomanGrammar(), parser, trace);
+    }
+    lastParseInfo = { parser, ...result.metrics, trace };
+    return result.ast;
+  } catch (error) {
+    lastParseInfo = { parser, steps: trace.length, states: error.states ?? 0, calls: 0, mode: parser, trace, error };
+    throw error;
+  }
+}
+
+function formatAstTree(ast) {
+  const label = (node) => {
+    const detail = node.name ?? node.operator ?? node.value;
+    return node.type + (detail === undefined ? "" : " " + detail);
+  };
+  const lines = ["Parser: " + $("parser").value, label(ast)];
+  const append = (node, prefix, last) => {
+    lines.push(prefix + (last ? "\\-- " : "|-- ") + label(node));
+    const childPrefix = prefix + (last ? "    " : "|   ");
+    node.children.forEach((child, index) => append(child, childPrefix, index === node.children.length - 1));
+  };
+  ast.children.forEach((child, index) => append(child, "", index === ast.children.length - 1));
+  return lines.join("\n");
+}
+
 function analyze() {
+  verifiedAst = null;
+  lastAst = null;
+  lastParseInfo = null;
+  lastSymbols = [];
+  debugState = { steps: [], index: 0, env: {}, output: [] };
+  $("compile").disabled = true;
+  $("run").disabled = true;
+  $("step").disabled = true;
+  panels.intermediate = emptyPanels.intermediate;
+  panels.optimized = emptyPanels.optimized;
+  panels.assembly = emptyPanels.assembly;
+  for (const id of ["icg-status", "opt-status", "target-status"]) {
+    $(id).textContent = "Pending";
+    $(id).dataset.state = "pending";
+  }
+  setSemanticAnalysis("Pending", "pending");
+  $("syntax-metrics").textContent = "";
   const tokens = scan(source.value).filter(({ kind }) => kind !== "space" && kind !== "comment");
   const diagnostics = [];
   const rows = tokens.map(({ offset, kind, value }) => {
@@ -201,7 +957,892 @@ function analyze() {
   panels.problems = diagnostics.join("\n") || "No unrecognized characters found.";
   panels.output = activeFile + " · " + tokens.length + " tokens · " + diagnostics.length + " lexical issues";
   setAnalysis(diagnostics.length ? "Issues" : "Scanned", diagnostics.length ? "issues" : "complete", panels.output);
-  switchTab(diagnostics.length ? "problems" : "tokens");
+  if (diagnostics.length) {
+    setSyntaxAnalysis("Blocked", "issues");
+    setSemanticAnalysis("Blocked", "issues");
+    switchTab("problems");
+    return;
+  }
+
+  try {
+    const ast = parseTokens(tokens);
+    updateParseMetrics();
+    lastAst = ast;
+    panels.ast = formatAstTree(ast);
+    renderVisualAst(ast);
+    panels.problems = "No syntax errors found.";
+    setSyntaxAnalysis("Parsed", "complete");
+    try {
+      lastSymbols = analyzeSemantics(ast);
+      panels.symbols = formatSymbolTable(lastSymbols);
+      panels.problems = "No semantic errors found.";
+      setSemanticAnalysis("Verified", "complete");
+      verifiedAst = ast;
+      $("compile").disabled = false;
+      switchTab("ast");
+    } catch (error) {
+      const { line, column } = cursorPosition(error.offset);
+      panels.problems = line + ":" + column + "  " + error.message;
+      setSemanticAnalysis("Semantic Error", "issues");
+      switchTab("problems");
+    }
+  } catch (error) {
+    updateParseMetrics();
+    const { line, column } = cursorPosition(error.offset);
+    panels.problems = line + ":" + column + "  " + error.message;
+    setSyntaxAnalysis("Syntax Error", "issues");
+    setSemanticAnalysis("Blocked", "issues");
+    switchTab("problems");
+  }
+}
+
+function parseMetricsText(info = lastParseInfo) {
+  if (!info) return "No parser run";
+  const metrics = [info.steps + " steps"];
+  if (info.states) metrics.push(info.states + " states");
+  if (info.calls) metrics.push(info.calls + " calls");
+  metrics.push(info.mode);
+  if (info.conflicts) metrics.push(info.conflicts + " resolved conflicts");
+  return metrics.join(" · ");
+}
+
+function updateParseMetrics() {
+  const details = parseMetricsText();
+  const parser = $("parser").value;
+  $("status-parser").textContent = "Parser: " + parser + " · " + details;
+  $("syntax-metrics").textContent = details;
+  panels.output = activeFile + " · " + lastParseInfo.steps + " parser steps · " + details;
+  $("status-analysis").textContent = panels.output;
+}
+
+function renderVisualAst(ast) {
+  const svgNamespace = "http://www.w3.org/2000/svg";
+  const boxHeight = 62;
+  const horizontalGap = 28;
+  const verticalGap = 46;
+  const makeSvgElement = (name, attributes = {}) => {
+    const element = document.createElementNS(svgNamespace, name);
+    for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
+    return element;
+  };
+  const nodeInfo = (node) => {
+    if (node.type === "Identifier") return { type: "Identifier", first: "variable", second: "name: " + node.name, category: "identifier" };
+    if (node.type === "Literal") {
+      const string = node.value.startsWith('"');
+      return { type: string ? "StringLiteral" : "NumericLiteral", first: "constant", second: "value: " + node.value, category: "literal" };
+    }
+    let second = "";
+    if (node.type === "VariableDeclaration" || node.type === "Assignment") second = "op: =";
+    else if (node.type === "BinaryExpression") second = "op: " + node.operator;
+    else if (node.type === "IfStatement") second = "agar";
+    else if (node.type === "OutputStatement") second = "likho";
+    else if (node.type === "Block") second = "body";
+    else if (node.type === "Program") second = "root";
+    return { type: node.type, first: node.type, second, category: "statement" };
+  };
+  const buildLayout = (node) => {
+    const info = nodeInfo(node);
+    const boxWidth = Math.max(184, Math.min(290, Math.max(info.first.length, info.second.length) * 7.2 + 28));
+    const children = (node.children ?? []).map(buildLayout);
+    const childrenWidth = children.reduce((sum, child) => sum + child.width, 0) + horizontalGap * Math.max(0, children.length - 1);
+    return { node, info, boxWidth, width: Math.max(boxWidth, childrenWidth), children, x: 0, y: 0 };
+  };
+  const tree = buildLayout(ast);
+  const place = (layout, left, depth) => {
+    layout.x = left + (layout.width - layout.boxWidth) / 2;
+    layout.y = 20 + depth * (boxHeight + verticalGap);
+    const childrenWidth = layout.children.reduce((sum, child) => sum + child.width, 0) + horizontalGap * Math.max(0, layout.children.length - 1);
+    let childLeft = left + (layout.width - childrenWidth) / 2;
+    for (const child of layout.children) {
+      place(child, childLeft, depth + 1);
+      childLeft += child.width + horizontalGap;
+    }
+  };
+  place(tree, 20, 0);
+  const nodes = [];
+  const edges = [];
+  const collect = (layout) => {
+    nodes.push(layout);
+    layout.children.forEach((child, index) => {
+      edges.push({ parent: layout, child, label: edgeLabel(layout.node, index) });
+      collect(child);
+    });
+  };
+  const edgeLabel = (node, index) => {
+    if (node.type === "IfStatement") return ["condition", "if-body", "else-body"][index] ?? "body";
+    if (node.type === "Program" || node.type === "Block") return "body";
+    if (node.type === "VariableDeclaration") return index === 0 ? "name" : "value";
+    if (node.type === "Assignment") return index === 0 ? "target" : "value";
+    if (node.type === "OutputStatement") return "value";
+    if (node.type === "BinaryExpression") return index === 0 ? "left" : "right";
+    return "child";
+  };
+  collect(tree);
+  const height = 40 + (Math.max(0, ...nodes.map((node) => node.y)) + boxHeight);
+  const width = Math.max(40 + tree.width, ...nodes.map((node) => node.x + node.boxWidth + 20));
+  const svg = makeSvgElement("svg", { xmlns: svgNamespace, width, height, viewBox: "0 0 " + width + " " + height, role: "img", "aria-label": "Abstract Syntax Tree diagram" });
+  for (const { parent, child, label } of edges) {
+    const startX = parent.x + parent.boxWidth / 2;
+    const startY = parent.y + boxHeight;
+    const endX = child.x + child.boxWidth / 2;
+    const endY = child.y;
+    svg.append(makeSvgElement("line", { x1: startX, y1: startY, x2: endX, y2: endY, stroke: "#64748b", "stroke-width": 1.5 }));
+    const text = makeSvgElement("text", { x: (startX + endX) / 2, y: (startY + endY) / 2 - 3, "text-anchor": "middle", fill: "#334155", "font-size": 10 });
+    text.textContent = label;
+    svg.append(text);
+  }
+  const colors = {
+    statement: { fill: "#cde4ff", stroke: "#5b8def" },
+    identifier: { fill: "#bbf7d0", stroke: "#22c55e" },
+    literal: { fill: "#fef08a", stroke: "#eab308" },
+  };
+  for (const layout of nodes) {
+    const color = colors[layout.info.category];
+    const group = makeSvgElement("g");
+    const rect = makeSvgElement("rect", { x: layout.x, y: layout.y, width: layout.boxWidth, height: boxHeight, rx: 4, fill: color.fill, stroke: color.stroke, "stroke-width": 1.5 });
+    const title = makeSvgElement("title");
+    title.textContent = layout.info.type + (layout.info.second ? " / " + layout.info.second : "");
+    const first = makeSvgElement("text", { x: layout.x + layout.boxWidth / 2, y: layout.y + 25, "text-anchor": "middle", fill: "#0f172a", "font-size": 12, "font-weight": 600 });
+    first.textContent = layout.info.first;
+    const second = makeSvgElement("text", { x: layout.x + layout.boxWidth / 2, y: layout.y + 45, "text-anchor": "middle", fill: "#0f172a", "font-size": 11 });
+    second.textContent = layout.info.second.length > 32 ? layout.info.second.slice(0, 29) + "..." : layout.info.second;
+    group.append(rect, title, first, second);
+    svg.append(group);
+  }
+  $("ast-visual").replaceChildren(svg);
+}
+
+const examplePrograms = [
+  {
+    name: "Grade Check (agar/warna)",
+    source: 'adad marks = 78;\nagar (marks >= 50) {\n  likho("Pass");\n} warna {\n  likho("Fail");\n}\n',
+  },
+  {
+    name: "Arithmetic & Precedence",
+    source: "adad result = 2 + 3 * 4;\nlikho(result);\n",
+  },
+  {
+    name: "Nested Conditionals",
+    source: 'adad score = 84;\nagar (score >= 50) {\n  agar (score >= 80) {\n    likho("Distinction");\n  } warna {\n    likho("Pass");\n  }\n} warna {\n  likho("Fail");\n}\n',
+  },
+  {
+    name: "Semantic Error Demo",
+    source: "likho(total);\n",
+  },
+];
+
+function makeDrawerCard(title, content, tag = "p") {
+  const card = document.createElement("section");
+  const heading = document.createElement("h3");
+  const body = document.createElement(tag);
+  card.className = "drawer-card";
+  heading.textContent = title;
+  body.textContent = content;
+  card.append(heading, body);
+  return card;
+}
+
+function makeLabTable(headers, rows) {
+  const table = document.createElement("table");
+  const head = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  const body = document.createElement("tbody");
+  table.className = "lab-table";
+  for (const header of headers) {
+    const cell = document.createElement("th");
+    cell.scope = "col";
+    cell.textContent = header;
+    headRow.append(cell);
+  }
+  head.append(headRow);
+  for (const row of rows) {
+    const tableRow = document.createElement("tr");
+    for (const value of row) {
+      const cell = document.createElement("td");
+      cell.textContent = value;
+      tableRow.append(cell);
+    }
+    body.append(tableRow);
+  }
+  table.append(head, body);
+  return table;
+}
+
+function makeLabSection(title, content) {
+  const section = document.createElement("section");
+  const heading = document.createElement("h3");
+  section.className = "drawer-card";
+  heading.textContent = title;
+  section.append(heading, content);
+  return section;
+}
+
+function firstStatementTokens(tokens) {
+  if (!tokens.length) return [];
+  if (tokens[0].value !== "agar") {
+    const end = tokens.findIndex(({ value }) => value === ";");
+    return tokens.slice(0, end === -1 ? tokens.length : end + 1);
+  }
+  let index = 0;
+  const consumeBlock = () => {
+    let depth = 0;
+    for (; index < tokens.length; index += 1) {
+      if (tokens[index].value === "{") depth += 1;
+      if (tokens[index].value === "}") depth -= 1;
+      if (depth === 0 && index > 0) {
+        index += 1;
+        return;
+      }
+    }
+  };
+  while (index < tokens.length && tokens[index].value !== "{") index += 1;
+  if (index < tokens.length) consumeBlock();
+  if (tokens[index]?.value === "warna") {
+    index += 1;
+    while (index < tokens.length && tokens[index].value !== "{") index += 1;
+    if (index < tokens.length) consumeBlock();
+  }
+  return tokens.slice(0, index);
+}
+
+function buildParsingTrace(tokens, parser) {
+  try {
+    parseTokens(tokens, parser);
+  } catch {
+    return lastParseInfo?.trace ?? [];
+  }
+  return lastParseInfo?.trace ?? [];
+}
+
+function buildDfaSvg() {
+  const namespace = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(namespace, "svg");
+  const element = (name, attributes = {}) => {
+    const item = document.createElementNS(namespace, name);
+    for (const [key, value] of Object.entries(attributes)) item.setAttribute(key, value);
+    return item;
+  };
+  svg.setAttribute("viewBox", "0 0 570 190");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "Finite automaton for RomanC lexical tokens");
+  svg.setAttribute("width", "570");
+  svg.setAttribute("height", "190");
+  const defs = element("defs");
+  const marker = element("marker", { id: "dfa-arrow", markerWidth: 8, markerHeight: 8, refX: 6, refY: 3, orient: "auto", markerUnits: "strokeWidth" });
+  marker.append(element("path", { d: "M0,0 L0,6 L7,3 z", fill: "#64748b" }));
+  defs.append(marker);
+  svg.append(defs);
+  const states = [
+    { id: "q0", x: 42, y: 112, start: true, final: false },
+    { id: "q1", x: 150, y: 48, final: true },
+    { id: "q2", x: 270, y: 48, final: true },
+    { id: "q3", x: 390, y: 48, final: true },
+    { id: "q4", x: 510, y: 112, final: true },
+  ];
+  const transitions = [
+    [42, 112, 150, 48, "[a-z_]", 89, 72],
+    [42, 112, 270, 48, "[0-9]", 155, 64],
+    [42, 112, 390, 48, '"', 220, 74],
+    [42, 112, 510, 112, "operator / delimiter", 276, 100],
+  ];
+  for (const [x1, y1, x2, y2, label, tx, ty] of transitions) {
+    svg.append(element("line", { x1: x1 + 20, y1: y1 - 8, x2: x2 - 22, y2: y2 + 5, stroke: "#64748b", "stroke-width": 1.5, "marker-end": "url(#dfa-arrow)" }));
+    const text = element("text", { x: tx, y: ty, "text-anchor": "middle", fill: "#334155", "font-size": 10 });
+    text.textContent = label;
+    svg.append(text);
+  }
+  for (const state of states) {
+    if (state.start) svg.append(element("line", { x1: 4, y1: state.y, x2: 18, y2: state.y, stroke: "#64748b", "stroke-width": 1.5, "marker-end": "url(#dfa-arrow)" }));
+    if (state.final) svg.append(element("circle", { cx: state.x, cy: state.y, r: 23, fill: "#cde4ff", stroke: "#5b8def", "stroke-width": 1.5 }));
+    svg.append(element("circle", { cx: state.x, cy: state.y, r: 19, fill: state.final ? "#cde4ff" : "#e2e8f0", stroke: state.final ? "#5b8def" : "#64748b", "stroke-width": 1.5 }));
+    const text = element("text", { x: state.x, y: state.y + 4, "text-anchor": "middle", fill: "#0f172a", "font-size": 11, "font-weight": 600 });
+    text.textContent = state.id;
+    svg.append(text);
+  }
+  const names = ["Identifier / Keyword", "Number", "String literal", "Operator / Delimiter"];
+  for (let index = 1; index < states.length; index += 1) {
+    const state = states[index];
+    const loop = element("path", { d: "M" + (state.x - 12) + " " + (state.y - 17) + " C" + (state.x - 22) + " " + (state.y - 43) + " " + (state.x + 22) + " " + (state.y - 43) + " " + (state.x + 12) + " " + (state.y - 17), fill: "none", stroke: "#64748b", "stroke-width": 1.2, "marker-end": "url(#dfa-arrow)" });
+    svg.append(loop);
+    const label = element("text", { x: state.x, y: state.y - 36, "text-anchor": "middle", fill: "#334155", "font-size": 9 });
+    label.textContent = index === 1 ? "[a-z_0-9]*" : index === 2 ? "[0-9.]*" : index === 3 ? "chars" : "operators";
+    svg.append(label);
+    const name = element("text", { x: state.x, y: state.y + 39, "text-anchor": "middle", fill: "#475569", "font-size": 9 });
+    name.textContent = names[index - 1];
+    svg.append(name);
+  }
+  return svg;
+}
+
+function renderParsingLab(body) {
+  const firstFollow = [
+    ["Program", "adad, identifier, agar, likho, epsilon", "end of input"],
+    ["Stmt", "adad, identifier, agar, likho", "adad, identifier, agar, likho, }, end of input"],
+    ["Decl", "adad", "adad, identifier, agar, likho, }, end of input"],
+    ["IfStmt", "agar", "adad, identifier, agar, likho, }, end of input"],
+    ["Output", "likho", "adad, identifier, agar, likho, }, end of input"],
+    ["Expr", "number, string, identifier, (", "), ;"],
+    ["Term", "number, string, identifier, (", "*, /, %, +, -, comparisons, ), ;"],
+    ["Factor", "number, string, identifier, (", "*, /, %, +, -, comparisons, ), ;"],
+  ];
+  body.append(makeLabSection("FIRST & FOLLOW Sets", makeLabTable(["Non-Terminal", "FIRST", "FOLLOW"], firstFollow)));
+
+  const allTokens = activeFile.endsWith(".rc")
+    ? scan(source.value).filter(({ kind }) => kind !== "space" && kind !== "comment")
+    : [];
+  const traceTokens = firstStatementTokens(allTokens);
+  const trace = buildParsingTrace(traceTokens, $("parser").value);
+  body.append(makeLabSection("Live Parsing Trace", makeLabTable(["Step", "Stack", "Input", "Action"], trace)));
+  body.append(makeLabSection("Parser Comparison", makeLabTable(
+    ["Parser", "Strategy", "Notes"],
+    [
+      ["LL(1)", "Top-down", "Predictive table; no backtracking"],
+      ["Recursive Descent", "Top-down", "Handwritten procedure per rule"],
+      ["SLR(1)", "Bottom-up", "LR(0) items with FOLLOW reductions"],
+      ["LALR(1)", "Bottom-up", "Merged LR(1) lookahead states"],
+    ],
+  )));
+  body.append(makeLabSection("Operator Precedence", makeLabTable(
+    ["Operators", "Precedence", "Associativity"],
+    [["* / %", "4", "Left"], ["+ -", "3", "Left"], ["< <= > >= == !=", "2", "Left"], ["=", "1", "Right"]],
+  )));
+}
+
+function renderDfa(body) {
+  const diagram = document.createElement("div");
+  diagram.className = "drawer-diagram";
+  diagram.append(buildDfaSvg());
+  body.append(makeLabSection("Lexical Token DFA", diagram));
+  const tokens = activeFile.endsWith(".rc") ? scan(source.value) : [];
+  const counts = new Map();
+  for (const { kind } of tokens) counts.set(kind, (counts.get(kind) ?? 0) + 1);
+  const labels = { keyword: "Keyword", identifier: "Identifier", number: "Number", string: "String", operator: "Operator", delimiter: "Delimiter", comment: "Comment", invalid: "Invalid", space: "Whitespace" };
+  const rows = [...counts.entries()].map(([kind, count]) => [labels[kind] ?? kind, String(count)]);
+  const summary = rows.length ? makeLabTable(["Token Type", "Count"], rows) : makeLabTable(["Token Type", "Count"], [["No source tokens", "0"]]);
+  const total = document.createElement("p");
+  total.className = "drawer-summary";
+  total.textContent = "Current file: " + activeFile + " · " + tokens.length + " scanned tokens";
+  const section = makeLabSection("Current File Token Breakdown", summary);
+  section.append(total);
+  body.append(section);
+}
+
+let modalScreen = null;
+let modalOpener = null;
+
+function studioCard(title, content) {
+  const card = document.createElement("section");
+  const heading = document.createElement("h2");
+  card.className = "studio-card";
+  heading.textContent = title;
+  card.append(heading, content);
+  return card;
+}
+
+function openStudioScreen(view, title) {
+  const modal = $("screen-modal");
+  const body = $("screen-modal-body");
+  modalOpener = document.activeElement;
+  modalScreen = view;
+  $("screen-modal-title").textContent = title;
+  $("screen-modal-parser").textContent = $("parser").value;
+  body.replaceChildren();
+  if (view === "parsing-lab") {
+    renderParsingLab(body);
+  } else if (view === "dfa") {
+    renderDfa(body);
+  } else if (view === "ast") {
+    const diagram = document.createElement("div");
+    diagram.className = "studio-ast-visual";
+    if (lastAst) {
+      const svg = $("ast-visual").querySelector("svg");
+      if (svg) diagram.append(svg.cloneNode(true));
+    }
+    body.append(studioCard("Visual AST", diagram));
+  } else if (view === "tokens") {
+    const tokens = scan(source.value).filter(({ kind }) => kind !== "space" && kind !== "comment");
+    const rows = tokens.map(({ offset, kind, value }) => {
+      const { line, column } = cursorPosition(offset);
+      return [line + ":" + column, kind, value];
+    });
+    const table = makeLabTable(["Location", "Token Type", "Value"], rows);
+    table.classList.add("studio-table");
+    body.append(studioCard("Token Stream", table));
+  } else if (view === "symbols") {
+    const rows = lastSymbols.map(({ name, type, scope, status }) => [name, type, scope, status]);
+    const table = makeLabTable(["Name", "Type", "Scope", "Status"], rows);
+    table.classList.add("studio-table");
+    body.append(studioCard("Symbol Table", table));
+  } else if (["intermediate", "optimized", "assembly"].includes(view)) {
+    const lines = (panels[view] ?? "").split("\n").filter(Boolean).map((instruction, index) => [String(index + 1), instruction]);
+    const table = makeLabTable(["#", "Instruction"], lines);
+    table.classList.add("studio-table");
+    body.append(studioCard(title, table));
+  } else {
+    const pre = document.createElement("pre");
+    pre.className = "studio-code";
+    pre.textContent = panels[view] ?? "No content is available for this view yet.";
+    body.append(pre);
+  }
+  modal.hidden = false;
+  $("screen-modal-close").focus();
+}
+
+function closeStudioScreen() {
+  $("screen-modal").hidden = true;
+  modalScreen = null;
+  if (modalOpener?.isConnected) modalOpener.focus();
+}
+
+function addDrawerExpandButton(body, view, title) {
+  const button = document.createElement("button");
+  button.className = "drawer-open-screen";
+  button.textContent = "Expand Screen  ⤢";
+  button.addEventListener("click", () => openStudioScreen(view, title));
+  body.prepend(button);
+}
+
+function renderDrawer(screen) {
+  const drawer = $("studio-drawer");
+  const body = $("drawer-body");
+  const titles = { examples: "Example Programs", reference: "Language Reference", settings: "Compiler Settings", "parsing-lab": "Parsing Lab", dfa: "DFA Visualizer" };
+  $("drawer-title").textContent = titles[screen];
+  body.replaceChildren();
+  drawer.classList.toggle("drawer-wide", screen === "parsing-lab" || screen === "dfa");
+  if (screen === "examples") {
+    for (const example of examplePrograms) {
+      const button = document.createElement("button");
+      button.textContent = example.name;
+      button.addEventListener("click", () => {
+        source.value = example.source;
+        files.set(activeFile, source.value);
+        renderSource();
+        resetAnalysis();
+        saveFiles();
+        analyze();
+        drawer.hidden = true;
+        $("toggle-examples").setAttribute("aria-expanded", "false");
+      });
+      const card = document.createElement("section");
+      card.className = "drawer-card";
+      card.append(button);
+      body.append(card);
+    }
+  } else if (screen === "reference") {
+    body.append(
+      makeDrawerCard("Keywords", "adad  Declare a numeric variable\nagar  Begin a conditional\nwarna  Alternate conditional branch\nlikho  Print a value", "pre"),
+      makeDrawerCard("Operators", "+  Addition     -  Subtraction\n*  Multiplication     /  Division\n%  Remainder\n==  Equal     !=  Not equal\n<  Less than     >  Greater than\n<=  Less than or equal\n>=  Greater than or equal", "pre"),
+      makeDrawerCard("Grammar", "Declaration: adad <identifier> = <expr>;\nAssignment: <identifier> = <expr>;\nConditional: agar (<expr>) { <statements> } warna { <statements> }\nOutput: likho(<expr>);\nExpressions: comparisons, + -, * / %, literals, names, ( <expr> )", "pre"),
+    );
+  } else if (screen === "settings") {
+    const fontSetting = document.createElement("label");
+    const fontValue = document.createElement("span");
+    const fontSlider = document.createElement("input");
+    fontSetting.className = "drawer-setting";
+    fontSetting.append("Editor Font Size ", fontValue);
+    fontSlider.type = "range";
+    fontSlider.min = "12";
+    fontSlider.max = "16";
+    fontSlider.step = "1";
+    fontSlider.value = String(editorFontSize);
+    fontSlider.addEventListener("input", () => {
+      editorFontSize = Number(fontSlider.value);
+      document.documentElement.style.setProperty("--editor-font-size", editorFontSize + "px");
+      fontValue.textContent = editorFontSize + "px";
+    });
+    fontValue.textContent = editorFontSize + "px";
+    fontSetting.append(fontSlider);
+
+    const foldingSetting = document.createElement("label");
+    const foldingToggle = document.createElement("input");
+    foldingSetting.className = "drawer-setting";
+    foldingToggle.type = "checkbox";
+    foldingToggle.checked = constantFolding;
+    foldingToggle.addEventListener("change", () => {
+      constantFolding = foldingToggle.checked;
+      store("romanc-constant-folding", constantFolding);
+    });
+    foldingSetting.append(foldingToggle, " Constant Folding");
+
+    const themeButton = document.createElement("button");
+    themeButton.textContent = document.documentElement.dataset.theme === "light" ? "Switch to dark theme" : "Switch to light theme";
+    themeButton.addEventListener("click", () => {
+      const theme = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+      applyTheme(theme);
+      store("romanc-theme", theme);
+      themeButton.textContent = theme === "light" ? "Switch to dark theme" : "Switch to light theme";
+    });
+    const themeSetting = document.createElement("label");
+    themeSetting.className = "drawer-setting";
+    themeSetting.textContent = "Theme";
+    themeSetting.append(themeButton);
+
+    const card = document.createElement("section");
+    card.className = "drawer-card";
+    card.append(fontSetting, foldingSetting, themeSetting);
+    body.append(card);
+  } else if (screen === "parsing-lab") {
+    renderParsingLab(body);
+    addDrawerExpandButton(body, screen, "Parsing Lab");
+  } else {
+    renderDfa(body);
+    addDrawerExpandButton(body, screen, "DFA Visualizer");
+  }
+  drawer.hidden = false;
+  for (const id of ["toggle-examples", "toggle-reference", "toggle-settings", "toggle-parsing-lab", "toggle-dfa"]) {
+    $(id).setAttribute("aria-expanded", String(id === "toggle-" + screen));
+  }
+}
+
+function toggleDrawer(screen) {
+  const drawer = $("studio-drawer");
+  const toggle = $("toggle-" + screen);
+  if (!drawer.hidden && toggle.getAttribute("aria-expanded") === "true") {
+    drawer.hidden = true;
+    toggle.setAttribute("aria-expanded", "false");
+    return;
+  }
+  renderDrawer(screen);
+}
+
+function literalOperand(node) {
+  if (node.value.startsWith('"')) return { kind: "literal", value: JSON.parse(node.value) };
+  return { kind: "literal", value: Number(node.value) };
+}
+
+function displayOperand(operand) {
+  return operand.kind === "literal" && typeof operand.value === "string"
+    ? JSON.stringify(operand.value)
+    : String(operand.value);
+}
+
+function generateIntermediateCode(ast) {
+  const instructions = [];
+  let temporary = 0;
+  let label = 0;
+  const nextTemporary = () => "t" + ++temporary;
+  const nextLabel = () => "L" + ++label;
+  const lowerExpression = (node) => {
+    if (node.type === "Literal") return literalOperand(node);
+    if (node.type === "Identifier") return { kind: "symbol", value: node.name };
+    if (node.type === "ParenthesizedExpression") return lowerExpression(node.children[0]);
+    const [leftNode, rightNode] = node.children;
+    const result = nextTemporary();
+    instructions.push({
+      type: "binary",
+      result,
+      operator: node.operator,
+      left: lowerExpression(leftNode),
+      right: lowerExpression(rightNode),
+    });
+    return { kind: "symbol", value: result };
+  };
+  const lowerStatements = (statements) => {
+    for (const statement of statements) {
+      if (statement.type === "VariableDeclaration" || statement.type === "Assignment" || statement.type === "AssignmentStatement") {
+        const [identifier, expression] = statement.children;
+        instructions.push({ type: "assign", target: identifier.name, value: lowerExpression(expression) });
+      } else if (statement.type === "OutputStatement" || statement.type === "PrintStatement") {
+        instructions.push({ type: "param", value: lowerExpression(statement.children[0]) });
+        instructions.push({ type: "call", name: "likho", count: 1 });
+      } else if (statement.type === "IfStatement") {
+        const [condition, consequent, alternate] = statement.children;
+        const elseLabel = nextLabel();
+        const endLabel = alternate ? nextLabel() : null;
+        instructions.push({ type: "ifFalse", condition: lowerExpression(condition), label: elseLabel });
+        lowerStatements(consequent.children);
+        if (alternate) instructions.push({ type: "goto", label: endLabel });
+        instructions.push({ type: "label", label: elseLabel });
+        if (alternate) {
+          lowerStatements(alternate.children);
+          instructions.push({ type: "label", label: endLabel });
+        }
+      }
+    }
+  };
+  lowerStatements(ast.children);
+  return instructions;
+}
+
+function renderIntermediateCode(instructions) {
+  return instructions.map((instruction) => {
+    if (instruction.type === "binary") {
+      return instruction.result + " = " + displayOperand(instruction.left) + " " + instruction.operator + " " + displayOperand(instruction.right);
+    }
+    if (instruction.type === "assign") return instruction.target + " = " + displayOperand(instruction.value);
+    if (instruction.type === "param") return "param " + displayOperand(instruction.value);
+    if (instruction.type === "call") return "call " + instruction.name + ", " + instruction.count;
+    if (instruction.type === "ifFalse") return "ifFalse " + displayOperand(instruction.condition) + " goto " + instruction.label;
+    if (instruction.type === "goto") return "goto " + instruction.label;
+    return instruction.label + ":";
+  }).join("\n") || "No instructions generated.";
+}
+
+function optimizeIntermediateCode(instructions) {
+  const knownValues = new Map();
+  const resolve = (operand) => {
+    let value = operand;
+    const seen = new Set();
+    while (value.kind === "symbol" && knownValues.has(value.value) && !seen.has(value.value)) {
+      seen.add(value.value);
+      value = knownValues.get(value.value);
+    }
+    return value;
+  };
+  const fold = (operator, left, right) => {
+    if (left.kind !== "literal" || right.kind !== "literal" || typeof left.value !== "number" || typeof right.value !== "number") return null;
+    switch (operator) {
+      case "+": return left.value + right.value;
+      case "-": return left.value - right.value;
+      case "*": return left.value * right.value;
+      case "/": return right.value === 0 ? null : left.value / right.value;
+      case "%": return right.value === 0 ? null : left.value % right.value;
+      case "==": return left.value === right.value;
+      case "!=": return left.value !== right.value;
+      case "<": return left.value < right.value;
+      case ">": return left.value > right.value;
+      case "<=": return left.value <= right.value;
+      case ">=": return left.value >= right.value;
+      default: return null;
+    }
+  };
+  return instructions.map((instruction) => {
+    if (instruction.type === "binary") {
+      const left = resolve(instruction.left);
+      const right = resolve(instruction.right);
+      const folded = constantFolding ? fold(instruction.operator, left, right) : null;
+      if (folded !== null) {
+        const value = { kind: "literal", value: folded };
+        knownValues.set(instruction.result, value);
+        return { type: "assign", target: instruction.result, value };
+      }
+      knownValues.delete(instruction.result);
+      return { ...instruction, left, right };
+    }
+    if (instruction.type === "assign") {
+      const value = resolve(instruction.value);
+      knownValues.set(instruction.target, value);
+      return { ...instruction, value };
+    }
+    if (instruction.type === "param") return { ...instruction, value: resolve(instruction.value) };
+    if (instruction.type === "ifFalse") {
+      const result = { ...instruction, condition: resolve(instruction.condition) };
+      knownValues.clear();
+      return result;
+    }
+    if (instruction.type === "goto" || instruction.type === "label") {
+      knownValues.clear();
+    }
+    return instruction;
+  });
+}
+
+function generateAssembly(instructions) {
+  const comparisons = new Map();
+  const comparisonSets = { "==": "EQ", "!=": "NE", "<": "LT", ">": "GT", "<=": "LE", ">=": "GE" };
+  const falseJumps = { "==": "JNE", "!=": "JE", "<": "JGE", ">": "JLE", "<=": "JGT", ">=": "JLT" };
+  const arithmetic = { "+": "ADD", "-": "SUB", "*": "MUL", "/": "DIV", "%": "MOD" };
+  const output = [];
+  for (const instruction of instructions) {
+    if (instruction.type === "binary" && Object.hasOwn(comparisonSets, instruction.operator)) {
+      comparisons.set(instruction.result, instruction);
+      output.push("CMP " + displayOperand(instruction.left) + ", " + displayOperand(instruction.right));
+      output.push("SET" + comparisonSets[instruction.operator] + " " + instruction.result);
+    } else if (instruction.type === "binary") {
+      output.push(arithmetic[instruction.operator] + " " + instruction.result + ", " + displayOperand(instruction.left) + ", " + displayOperand(instruction.right));
+    } else if (instruction.type === "assign") {
+      output.push("MOV " + instruction.target + ", " + displayOperand(instruction.value));
+    } else if (instruction.type === "param") {
+      output.push("PARAM " + displayOperand(instruction.value));
+    } else if (instruction.type === "call") {
+      output.push("OUT");
+    } else if (instruction.type === "ifFalse") {
+      const comparison = instruction.condition.kind === "symbol" ? comparisons.get(instruction.condition.value) : null;
+      if (comparison) {
+        output.push("CMP " + displayOperand(comparison.left) + ", " + displayOperand(comparison.right));
+        output.push(falseJumps[comparison.operator] + " " + instruction.label);
+      } else {
+        output.push("CMP " + displayOperand(instruction.condition) + ", 0");
+        output.push("JE " + instruction.label);
+      }
+    } else if (instruction.type === "goto") {
+      output.push("JMP " + instruction.label);
+    } else {
+      output.push(instruction.label + ":");
+    }
+  }
+  return output.join("\n") || "No target instructions generated.";
+}
+
+function compileProgram() {
+  if (!verifiedAst) return;
+  debugState = buildDebugTrace(verifiedAst);
+  const intermediate = generateIntermediateCode(verifiedAst);
+  const optimized = optimizeIntermediateCode(intermediate);
+  panels.intermediate = renderIntermediateCode(intermediate);
+  panels.optimized = renderIntermediateCode(optimized);
+  panels.assembly = generateAssembly(optimized);
+  $("icg-status").textContent = "Generated";
+  $("icg-status").dataset.state = "complete";
+  $("opt-status").textContent = "Optimized";
+  $("opt-status").dataset.state = "complete";
+  $("target-status").textContent = "Generated";
+  $("target-status").dataset.state = "complete";
+  $("pipeline-status").textContent = "Compiled";
+  $("pipeline-status").dataset.state = "complete";
+  $("run").disabled = false;
+  $("step").disabled = false;
+  switchTab("intermediate");
+}
+
+function buildDebugTrace(ast) {
+  const state = { steps: [], index: 0, env: {}, output: [] };
+  const globalScope = { parent: null, values: Object.create(null) };
+  const findScope = (scope, name) => {
+    for (let current = scope; current; current = current.parent) {
+      if (Object.hasOwn(current.values, name)) return current;
+    }
+    throw new Error('Variable "' + name + '" is not available while stepping.');
+  };
+  const visibleValues = (scope) => {
+    const chain = [];
+    for (let current = scope; current; current = current.parent) chain.unshift(current.values);
+    return Object.fromEntries(chain.flatMap((values) => Object.entries(values)));
+  };
+  const evaluate = (node, scope) => {
+    if (node.type === "Literal") return literalOperand(node).value;
+    if (node.type === "Identifier") return findScope(scope, node.name).values[node.name];
+    if (node.type === "ParenthesizedExpression") return evaluate(node.children[0], scope);
+    const [leftNode, rightNode] = node.children;
+    const left = evaluate(leftNode, scope);
+    const right = evaluate(rightNode, scope);
+    switch (node.operator) {
+      case "+": return left + right;
+      case "-": return left - right;
+      case "*": return left * right;
+      case "/": return left / right;
+      case "%": return left % right;
+      case "==": return left === right;
+      case "!=": return left !== right;
+      case "<": return left < right;
+      case ">": return left > right;
+      case "<=": return left <= right;
+      case ">=": return left >= right;
+      default: throw new Error("Unsupported operator " + node.operator);
+    }
+  };
+  const record = (label, scope, output = null) => {
+    state.steps.push({ label, env: visibleValues(scope), output });
+  };
+  const execute = (statements, scope) => {
+    for (const statement of statements) {
+      if (statement.type === "VariableDeclaration") {
+        const [identifier, initializer] = statement.children;
+        const value = evaluate(initializer, scope);
+        scope.values[identifier.name] = value;
+        record("adad " + identifier.name + " = " + String(value), scope);
+      } else if (statement.type === "Assignment" || statement.type === "AssignmentStatement") {
+        const [identifier, expression] = statement.children;
+        const value = evaluate(expression, scope);
+        findScope(scope, identifier.name).values[identifier.name] = value;
+        record(identifier.name + " = " + String(value), scope);
+      } else if (statement.type === "OutputStatement" || statement.type === "PrintStatement") {
+        const value = String(evaluate(statement.children[0], scope));
+        record("likho(" + value + ")", scope, value);
+      } else if (statement.type === "IfStatement") {
+        const [condition, consequent, alternate] = statement.children;
+        const result = Boolean(evaluate(condition, scope));
+        record("agar (...) -> " + (result ? "true" : "false"), scope);
+        const branch = result ? consequent : alternate;
+        if (branch) execute(branch.children, { parent: scope, values: Object.create(null) });
+      }
+    }
+  };
+  execute(ast.children, globalScope);
+  return state;
+}
+
+function stepProgram() {
+  if (!debugState.steps.length) {
+    panels.terminal = "No executable statements to step through.";
+    switchTab("terminal");
+    return;
+  }
+  if (debugState.index >= debugState.steps.length) {
+    debugState = { steps: debugState.steps, index: 0, env: {}, output: [] };
+  }
+  const step = debugState.steps[debugState.index];
+  const stepNumber = debugState.index + 1;
+  debugState.index += 1;
+  debugState.env = { ...step.env };
+  if (step.output !== null) debugState.output.push(step.output);
+  const variables = Object.entries(debugState.env)
+    .map(([name, value]) => name + " = " + String(value))
+    .join(", ") || "(none)";
+  panels.terminal = "Step " + stepNumber + " of " + debugState.steps.length + ": " + step.label +
+    "\nVariables: " + variables +
+    "\nOutput:\n" + (debugState.output.length ? debugState.output.join("\n") : "(none)");
+  switchTab("terminal");
+  if (debugState.index === debugState.steps.length) {
+    debugState = { steps: debugState.steps, index: 0, env: {}, output: [] };
+  }
+}
+
+function runProgram() {
+  if (!verifiedAst) return;
+  const outputs = [];
+  const globalScope = { parent: null, values: new Map() };
+  const findScope = (scope, name) => {
+    for (let current = scope; current; current = current.parent) {
+      if (current.values.has(name)) return current;
+    }
+    throw new Error('Variable "' + name + '" is not available at runtime.');
+  };
+  const evaluate = (node, scope) => {
+    if (node.type === "Literal") return literalOperand(node).value;
+    if (node.type === "Identifier") return findScope(scope, node.name).values.get(node.name);
+    if (node.type === "ParenthesizedExpression") return evaluate(node.children[0], scope);
+    const [leftNode, rightNode] = node.children;
+    const left = evaluate(leftNode, scope);
+    const right = evaluate(rightNode, scope);
+    switch (node.operator) {
+      case "+": return left + right;
+      case "-": return left - right;
+      case "*": return left * right;
+      case "/": return left / right;
+      case "%": return left % right;
+      case "==": return left === right;
+      case "!=": return left !== right;
+      case "<": return left < right;
+      case ">": return left > right;
+      case "<=": return left <= right;
+      case ">=": return left >= right;
+      default: throw new Error("Unsupported operator " + node.operator);
+    }
+  };
+  const execute = (statements, scope) => {
+    for (const statement of statements) {
+      if (statement.type === "VariableDeclaration") {
+        const [identifier, initializer] = statement.children;
+        scope.values.set(identifier.name, evaluate(initializer, scope));
+      } else if (statement.type === "Assignment" || statement.type === "AssignmentStatement") {
+        const [identifier, expression] = statement.children;
+        findScope(scope, identifier.name).values.set(identifier.name, evaluate(expression, scope));
+      } else if (statement.type === "OutputStatement" || statement.type === "PrintStatement") {
+        outputs.push(String(evaluate(statement.children[0], scope)));
+      } else if (statement.type === "IfStatement") {
+        const [condition, consequent, alternate] = statement.children;
+        const branch = evaluate(condition, scope) ? consequent : alternate;
+        if (branch) execute(branch.children, { parent: scope, values: new Map() });
+      }
+    }
+  };
+  execute(verifiedAst.children, globalScope);
+  panels.terminal = "> Running " + activeFile + "...\n" +
+    (outputs.length ? outputs.join("\n") + "\n" : "") +
+    "[Process exited with code 0]";
+  switchTab("terminal");
+  $("status-analysis").textContent = "Executed";
 }
 
 for (const [id, label] of tabs) {
@@ -213,6 +1854,7 @@ for (const [id, label] of tabs) {
   button.addEventListener("click", () => switchTab(id));
   $("console-tabs").append(button);
 }
+$("console-tabs").append($("expand-screen"));
 $("console-tabs").addEventListener("keydown", (event) => {
   const index = tabs.findIndex(([id]) => id === activeTab);
   const targets = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: tabs.length - 1 };
@@ -226,19 +1868,30 @@ for (const [index, [label, tab]] of phases.entries()) {
   const card = document.createElement("article");
   const header = document.createElement("header");
   const badge = document.createElement("span");
+  const metric = document.createElement("small");
   const details = document.createElement("button");
   card.className = "phase";
   badge.className = "badge";
-  badge.textContent = index === 0 ? "Pending" : "Unavailable";
+  badge.textContent = index < 3 ? "Pending" : "Unavailable";
   if (index === 0) badge.id = "lexical-status";
+  if (index === 1) badge.id = "syntax-status";
+  if (index === 2) badge.id = "semantic-status";
+  if (index === 3) badge.id = "icg-status";
+  if (index === 4) badge.id = "opt-status";
+  if (index === 5) badge.id = "target-status";
+  if (index === 1) {
+    metric.id = "syntax-metrics";
+    metric.className = "phase-metrics";
+  }
   details.textContent = "View details";
   details.setAttribute("aria-label", "View " + label + " details");
   details.addEventListener("click", () => {
-    switchTab(tab);
-    $("tab-" + tab).focus();
+    openStudioScreen(tab, label);
   });
   header.append(label, badge);
-  card.append(header, details);
+  card.append(header);
+  if (index === 1) card.append(metric);
+  card.append(details);
   $("phases").append(card);
 }
 
@@ -252,6 +1905,29 @@ for (const id of ["explorer", "pipeline"]) {
   setOpen(!matchMedia("(max-width: 650px)").matches);
   toggle.addEventListener("click", () => setOpen(panel.hidden));
 }
+
+const consoleResizer = $("console-resizer");
+const workbench = document.querySelector(".workbench");
+let resizeStart = null;
+consoleResizer.addEventListener("pointerdown", (event) => {
+  resizeStart = { y: event.clientY, height: $("console-content").parentElement.getBoundingClientRect().height };
+  consoleResizer.setPointerCapture(event.pointerId);
+});
+consoleResizer.addEventListener("pointermove", (event) => {
+  if (!resizeStart) return;
+  const maxHeight = window.innerHeight * 0.75;
+  const height = Math.min(maxHeight, Math.max(110, resizeStart.height + resizeStart.y - event.clientY));
+  workbench.style.setProperty("--console-height", height + "px");
+});
+const stopResizing = () => { resizeStart = null; };
+consoleResizer.addEventListener("pointerup", stopResizing);
+consoleResizer.addEventListener("pointercancel", stopResizing);
+consoleResizer.addEventListener("dblclick", () => {
+  const compact = 180;
+  const expanded = window.innerHeight * 0.55;
+  const current = $("console-content").parentElement.getBoundingClientRect().height;
+  workbench.style.setProperty("--console-height", Math.abs(current - compact) < Math.abs(current - expanded) ? expanded + "px" : compact + "px");
+});
 
 source.addEventListener("input", () => {
   files.set(activeFile, source.value);
@@ -282,6 +1958,25 @@ $("download").addEventListener("click", () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 $("analyze").addEventListener("click", analyze);
+$("compile").addEventListener("click", compileProgram);
+$("run").addEventListener("click", runProgram);
+$("step").addEventListener("click", stepProgram);
+$("toggle-examples").addEventListener("click", () => toggleDrawer("examples"));
+$("toggle-reference").addEventListener("click", () => toggleDrawer("reference"));
+$("toggle-settings").addEventListener("click", () => toggleDrawer("settings"));
+$("toggle-parsing-lab").addEventListener("click", () => toggleDrawer("parsing-lab"));
+$("toggle-dfa").addEventListener("click", () => toggleDrawer("dfa"));
+$("expand-screen").addEventListener("click", () => {
+  const current = tabs.find(([id]) => id === activeTab);
+  openStudioScreen(activeTab, current?.[1] ?? "Output");
+});
+$("screen-modal-close").addEventListener("click", closeStudioScreen);
+$("screen-modal").addEventListener("click", (event) => {
+  if (event.target === $("screen-modal")) closeStudioScreen();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !$("screen-modal").hidden) closeStudioScreen();
+});
 $("show-problems").addEventListener("click", () => {
   switchTab("problems");
   $("tab-problems").focus();
@@ -289,7 +1984,15 @@ $("show-problems").addEventListener("click", () => {
 function updateParser() {
   $("status-parser").textContent = "Parser: " + $("parser").value;
 }
-$("parser").addEventListener("change", updateParser);
+$("parser").addEventListener("change", () => {
+  updateParser();
+  if (activeFile.endsWith(".rc")) analyze();
+  if (!$("studio-drawer").hidden && $("drawer-title").textContent === "Parsing Lab") renderDrawer("parsing-lab");
+  if (modalScreen) {
+    const title = $("screen-modal-title").textContent;
+    openStudioScreen(modalScreen, title);
+  }
+});
 
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;

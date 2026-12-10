@@ -27,19 +27,29 @@
       </select>
     </label>
     <button class="primary" id="analyze">Analyze</button>
-    <button disabled title="Compiler backend unavailable">Compile</button>
-    <button disabled title="Execution backend unavailable">Run</button>
+    <button id="compile" disabled title="Compiler backend unavailable">Compile</button>
+    <button id="run" disabled title="Execution backend unavailable">Run</button>
+    <button id="step" disabled title="Compile first to step through execution">Step</button>
     <button class="end" id="theme">Light theme</button>
   </section>
   <main class="workspace">
     <nav class="rail" aria-label="Panels">
-      <button id="toggle-explorer" aria-controls="explorer" aria-expanded="true" title="Explorer" aria-label="Explorer">▤</button>
-      <button id="toggle-pipeline" aria-controls="pipeline" aria-expanded="true" title="Compiler pipeline" aria-label="Compiler pipeline">⋮</button>
-      <button id="show-problems" title="Problems" aria-label="Problems">!</button>
+      <button id="toggle-explorer" aria-controls="explorer" aria-expanded="true" title="Files" aria-label="Files"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3.5h4l1.5 2H14v7H2zM2 5.5V3h4l1.5 2"/></svg><span>Files</span></button>
+      <button id="toggle-pipeline" aria-controls="pipeline" aria-expanded="true" title="Pipeline" aria-label="Pipeline"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3h4v3H3zM9 10h4v3H9zM7 4.5h2v7H7M9 11.5h-2"/></svg><span>Pipeline</span></button>
+      <button id="show-problems" title="Errors" aria-label="Errors"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2 14 13H2zM8 6v3M8 11.5v.1"/></svg><span>Errors</span></button>
+      <button id="toggle-examples" aria-controls="studio-drawer" aria-expanded="false" title="Examples" aria-label="Examples"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 2.5h8l2 2V14H3zM11 2.5v2h2M5.5 7h5M5.5 9.5h5M5.5 12h3"/></svg><span>Examples</span></button>
+      <button id="toggle-reference" aria-controls="studio-drawer" aria-expanded="false" title="Guide" aria-label="Guide"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5c2-1 4-.5 5.5.5v9c-1.5-1-3.5-1.5-5.5-.5zM13.5 3.5c-2-1-4-.5-5.5.5v9c1.5-1 3.5-1.5 5.5-.5z"/></svg><span>Guide</span></button>
+      <button id="toggle-parsing-lab" aria-controls="studio-drawer" aria-expanded="false" title="Parse Lab" aria-label="Parse Lab"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h5v3H2zM9 10h5v3H9zM7 4.5h2v7M9 11.5H7"/></svg><span>Parse Lab</span></button>
+      <button id="toggle-dfa" aria-controls="studio-drawer" aria-expanded="false" title="DFA" aria-label="DFA"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="4" cy="8" r="2"/><circle cx="12" cy="4" r="2"/><circle cx="12" cy="12" r="2"/><path d="m6 7 4-2M6 9l4 2"/></svg><span>DFA</span></button>
+      <button id="toggle-settings" aria-controls="studio-drawer" aria-expanded="false" title="Settings" aria-label="Settings"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 2h3l.4 1.6 1.4.8 1.5-.4 1.5 2.6-1.2 1.1v1.6l1.2 1.1-1.5 2.6-1.5-.4-1.4.8L9.5 15h-3l-.4-1.6-1.4-.8-1.5.4-1.5-2.6 1.2-1.1V7.7L1.7 6.6l1.5-2.6 1.5.4 1.4-.8z"/><circle cx="8" cy="8.5" r="2"/></svg><span>Settings</span></button>
     </nav>
     <aside id="explorer" class="explorer" aria-label="Explorer">
       <h2>Project Files</h2>
       <div id="file-list"></div>
+    </aside>
+    <aside id="studio-drawer" class="explorer" hidden>
+      <h2 id="drawer-title"></h2>
+      <div id="drawer-body" class="drawer-body"></div>
     </aside>
     <div class="workbench">
       <div class="upper">
@@ -59,9 +69,10 @@
           <div id="phases"></div>
         </aside>
       </div>
+      <div id="console-resizer" class="console-resizer" title="Drag to resize console"></div>
       <section class="console" aria-label="Developer console">
-        <div id="console-tabs" class="console-tabs" role="tablist" aria-label="Console views"></div>
-        <div id="console-content" role="tabpanel" tabindex="0"><pre id="console-output"></pre></div>
+        <div id="console-tabs" class="console-tabs" role="tablist" aria-label="Console views"><button id="expand-screen" type="button" title="Expand Screen" aria-label="Expand Screen">⤢</button></div>
+        <div id="console-content" role="tabpanel" tabindex="0"><pre id="console-output"></pre><div id="ast-visual" hidden></div></div>
       </section>
     </div>
   </main>
@@ -69,5 +80,14 @@
     <span id="status-file"></span><span id="cursor"></span><span id="status-parser"></span>
     <span id="status-analysis" class="end" role="status">Ready</span>
   </footer>
+  <div id="screen-modal" class="screen-modal" hidden role="dialog" aria-modal="true" aria-labelledby="screen-modal-title">
+    <div class="screen-modal-frame">
+      <header class="screen-modal-header">
+        <div class="screen-modal-heading"><h1 id="screen-modal-title"></h1><span id="screen-modal-parser" class="badge"></span></div>
+        <button id="screen-modal-close" type="button">Close (Esc)</button>
+      </header>
+      <div id="screen-modal-body" class="screen-modal-body"></div>
+    </div>
+  </div>
 </body>
 </html>
