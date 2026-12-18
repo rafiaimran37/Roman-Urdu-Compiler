@@ -54,6 +54,8 @@ button, select {
   border-radius: 4px;
   padding: 4px 9px;
 }
+.guide-link { display: inline-block; padding: 4px 9px; color: var(--accent); text-decoration: none; border: 1px solid var(--edge); border-radius: 4px; }
+.guide-link:hover { background: var(--hover); }
 button:not(:disabled) { cursor: pointer; }
 button:not(:disabled):hover { background: var(--hover); }
 button:disabled { color: var(--muted); opacity: .65; }
@@ -128,13 +130,31 @@ h2 { display: flex; justify-content: space-between; align-items: center; gap: 6p
 .phase button { margin-top: 5px; padding: 0; border: 0; color: var(--accent); font-size: 12px; }
 .console-resizer { height: 5px; cursor: ns-resize; background: transparent; touch-action: none; }
 .console-resizer:hover, .console-resizer:active { background: var(--accent); }
-.console { display: flex; flex-direction: column; min-height: 0; border-top: 1px solid var(--edge); background: var(--panel); }
+.console { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-top: 1px solid var(--edge); background: var(--panel); }
 .console-tabs { display: flex; flex-shrink: 0; overflow-x: auto; background: var(--bar); border-bottom: 1px solid var(--edge); }
 .console-tabs button { white-space: nowrap; background: transparent; color: var(--muted); border: 0; border-bottom: 2px solid transparent; border-radius: 0; padding: 7px 10px; }
 .console-tabs button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
 #expand-screen { position: sticky; right: 0; margin-left: auto; color: var(--accent); font-size: 17px; line-height: 1; }
-#console-content { flex: 1; overflow: auto; }
+#console-content { flex: 1; min-width: 0; overflow: auto; }
 #console-output { margin: 0; padding: 10px 12px; font: 12px/1.6 var(--mono); }
+#icg-panel { min-width: 0; padding: 10px 12px 18px; }
+.icg-subtabs { display: flex; flex-wrap: wrap; gap: 8px; padding-bottom: 12px; border-bottom: 1px solid var(--edge); }
+.icg-tab-group { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 3px; border: 1px solid var(--edge); border-radius: 4px; background: var(--bar); }
+.icg-category { padding: 0 7px; color: var(--muted); font-size: 11px; font-weight: 600; }
+.icg-tab-group button { padding: 5px 8px; border-color: transparent; background: transparent; font-size: 12px; white-space: nowrap; }
+.icg-tab-group button[aria-pressed="true"] { color: var(--text); border-color: var(--edge); background: var(--selection); }
+.icg-view { min-width: 0; padding-top: 12px; }
+.icg-view h2 { padding: 0 0 4px; color: var(--text); font-size: 14px; text-transform: none; letter-spacing: 0; }
+.icg-description, .icg-placeholder { margin: 0 0 12px; color: var(--muted); }
+.icg-placeholder { padding: 14px 0; }
+.icg-table { width: 100%; min-width: 540px; border-collapse: collapse; table-layout: auto; }
+.icg-table th, .icg-table td { padding: 7px 9px; border-bottom: 1px solid var(--edge); text-align: left; vertical-align: top; }
+.icg-table th { color: var(--text); font-weight: 600; }
+.icg-table td { color: var(--muted); font-family: var(--mono); overflow-wrap: anywhere; }
+.icg-graph { max-width: 100%; margin-top: 12px; overflow: auto; border: 1px solid var(--edge); border-radius: 4px; background: var(--base); }
+.icg-graph svg { display: block; min-width: max-content; }
+.icg-modal-content { min-width: 0; }
+.icg-modal-content .icg-table { min-width: 680px; }
 #ast-visual { min-width: max-content; min-height: max-content; padding: 12px; }
 #ast-visual svg { display: block; }
 footer { border-top: 1px solid var(--edge); gap: 12px; font-size: 11px; }
@@ -159,11 +179,41 @@ footer { border-top: 1px solid var(--edge); gap: 12px; font-size: 11px; }
 .screen-modal-body .drawer-wide-content { max-width: 1240px; margin-inline: auto; }
 .screen-modal-body .drawer-diagram { display: flex; justify-content: center; padding: 12px; }
 .screen-modal-body .lab-table { font-size: 13px; }
+.guide-page { display: block; min-height: 100vh; height: auto; background: var(--base); }
+.guide-header { display: flex; align-items: center; gap: 12px; padding: 12px clamp(16px, 4vw, 48px); border-bottom: 1px solid var(--edge); background: var(--bar); }
+.guide-header a { color: var(--accent); text-decoration: none; }
+.guide-header strong { margin-right: auto; }
+.guide-main { width: min(1120px, 100%); margin: 0 auto; padding: 34px clamp(16px, 4vw, 40px) 60px; }
+.guide-intro { padding: 24px 0; border-bottom: 1px solid var(--edge); }
+.guide-intro h1 { margin: 0 0 8px; font-size: 32px; }
+.guide-intro p { max-width: 720px; margin: 0; color: var(--muted); font-size: 15px; }
+.guide-section { padding: 24px 0; border-bottom: 1px solid var(--edge); }
+.guide-section h2 { padding: 0 0 12px; color: var(--text); font-size: 18px; text-transform: none; letter-spacing: 0; }
+.guide-section p, .guide-note { max-width: 820px; color: var(--muted); }
+.guide-table { width: 100%; border-collapse: collapse; }
+.guide-table th, .guide-table td { padding: 10px 12px; border-bottom: 1px solid var(--edge); text-align: left; vertical-align: top; }
+.guide-table th { color: var(--text); }
+.guide-table td { color: var(--muted); }
+.guide-table code, .guide-code { font-family: var(--mono); }
+.guide-table code { color: var(--accent); }
+.guide-code { overflow-x: auto; margin: 12px 0; padding: 16px; border: 1px solid var(--edge); border-radius: 4px; background: var(--panel); color: var(--text); font-size: 13px; line-height: 1.65; white-space: pre; }
+.guide-callout { padding: 12px 14px; border-left: 3px solid var(--accent); background: var(--panel); color: var(--text); }
+.guide-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
+@media (max-width: 650px) {
+  .guide-columns { grid-template-columns: 1fr; gap: 8px; }
+  .guide-intro h1 { font-size: 26px; }
+  .guide-table th, .guide-table td { padding: 8px 6px; }
+}
 @media (max-width: 850px) {
   .explorer { width: 145px; }
   .pipeline { width: 205px; }
 }
 @media (max-width: 650px) {
+  .icg-subtabs { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .icg-tab-group { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; width: 100%; min-width: 0; }
+  .icg-category { grid-column: 1 / -1; padding: 3px 7px; }
+  .icg-tab-group button { min-width: 0; white-space: normal; }
+  #icg-panel { padding-inline: 8px; }
   .workspace, .upper { position: relative; }
   .explorer, .pipeline { position: absolute; z-index: 2; top: 0; bottom: 0; box-shadow: 0 4px 18px #0005; }
   .explorer { left: 44px; }

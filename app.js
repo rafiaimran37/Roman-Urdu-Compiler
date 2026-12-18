@@ -66,6 +66,8 @@ const emptyPanels = {
 };
 let panels = { ...emptyPanels };
 let activeTab = "output";
+let activeIcgView = "tac";
+let icgRepresentations = { postfix: null, tac: null, ast: null, dag: null };
 let verifiedAst = null;
 let lastAst = null;
 let lastParseInfo = null;
@@ -73,6 +75,7 @@ let lastSymbols = [];
 let editorFontSize = 13;
 let constantFolding = readStorage("romanc-constant-folding", true);
 let debugState = { steps: [], index: 0, env: {}, output: [] };
+// Keep this list aligned with the statement keywords accepted by the parsers.
 const keywords = new Set(["adad", "agar", "warna", "likho"]);
 const pattern = /(?<comment>\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(?<string>"(?:\\[^\r\n]|[^"\\\r\n])*")|(?<number>\d+(?:\.\d+)?)|(?<identifier>[A-Za-z_]\w*)|(?<operator>==|!=|<=|>=|&&|\|\||[=+\-*/%<>!])|(?<delimiter>[()[\]{},;])|(?<space>\s+)|(?<invalid>[\s\S])/g;
 
@@ -183,9 +186,13 @@ function switchTab(id) {
   }
   $("console-content").setAttribute("aria-labelledby", "tab-" + id);
   const showVisualAst = id === "ast" && lastAst !== null;
+  const showIcg = id === "intermediate";
+  $("icg-panel").hidden = !showIcg;
   $("console-output").hidden = showVisualAst;
+  if (showIcg) $("console-output").hidden = true;
   $("ast-visual").hidden = !showVisualAst;
-  if (!showVisualAst) $("console-output").textContent = panels[id] ?? "This phase requires the compiler backend.";
+  if (showIcg) renderIcgView();
+  else if (!showVisualAst) $("console-output").textContent = panels[id] ?? "This phase requires the compiler backend.";
   $("console-content").scrollTop = 0;
   $("console-content").scrollLeft = 0;
 }
@@ -276,6 +283,7 @@ function formatSymbolTable(entries) {
 
 function resetAnalysis() {
   panels = { ...emptyPanels };
+  icgRepresentations = { postfix: null, tac: null, ast: null, dag: null };
   verifiedAst = null;
   lastAst = null;
   lastParseInfo = null;
@@ -1373,6 +1381,11 @@ function openStudioScreen(view, title) {
     const table = makeLabTable(["Name", "Type", "Scope", "Status"], rows);
     table.classList.add("studio-table");
     body.append(studioCard("Symbol Table", table));
+  } else if (view === "intermediate") {
+    const content = document.createElement("div");
+    content.className = "icg-modal-content";
+    renderIcgRepresentation(content, activeIcgView);
+    body.append(studioCard(title + " · " + icgViewLabels[activeIcgView], content));
   } else if (["intermediate", "optimized", "assembly"].includes(view)) {
     const lines = (panels[view] ?? "").split("\n").filter(Boolean).map((instruction, index) => [String(index + 1), instruction]);
     const table = makeLabTable(["#", "Instruction"], lines);
@@ -1565,6 +1578,7 @@ function generateIntermediateCode(ast) {
 }
 
 function renderIntermediateCode(instructions) {
+  // TAC remains the executable intermediate stream used by optimization and code generation.
   return instructions.map((instruction) => {
     if (instruction.type === "binary") {
       return instruction.result + " = " + displayOperand(instruction.left) + " " + instruction.operator + " " + displayOperand(instruction.right);
@@ -1576,6 +1590,378 @@ function renderIntermediateCode(instructions) {
     if (instruction.type === "goto") return "goto " + instruction.label;
     return instruction.label + ":";
   }).join("\n") || "No instructions generated.";
+}
+
+const icgViewLabels = {
+  postfix: "Postfix Notation",
+  tac: "Three-Address Code",
+  ast: "AST with Pointers",
+  dag: "Directed Acyclic Graph",
+};
+
+// Postfix writes operands before operators and emits branch targets as separate lines.
+function generatePostfixNotation(ast) {
+  const lines = [];
+  let label = 0;
+  const nextLabel = () => "L" + ++label;
+  const expression = (node) => {
+    if (node.type === "Literal") return node.value;
+    if (node.type === "Identifier") return node.name;
+    if (node.type === "ParenthesizedExpression") return expression(node.children[0]);
+    return expression(node.children[0]) + " " + expression(node.children[1]) + " " + node.operator;
+  };
+  const emit = (instruction) => lines.push({ line: lines.length + 1, instruction });
+  const statements = (items) => {
+    for (const statement of items) {
+      if (statement.type === "VariableDeclaration" || statement.type === "Assignment") {
+        const [identifier, value] = statement.children;
+        emit(expression(value) + " " + identifier.name + " =");
+      } else if (statement.type === "OutputStatement") {
+        emit(expression(statement.children[0]) + " likho");
+      } else if (statement.type === "IfStatement") {
+        const [condition, consequent, alternate] = statement.children;
+        const alternateLabel = nextLabel();
+        const endLabel = alternate ? nextLabel() : alternateLabel;
+        emit("IF_FALSE " + expression(condition) + " GOTO " + alternateLabel);
+        statements(consequent.children);
+        if (alternate) emit("GOTO " + endLabel);
+        emit(alternateLabel + ":");
+        if (alternate) {
+          statements(alternate.children);
+          emit(endLabel + ":");
+        }
+      }
+    }
+  };
+  statements(ast.children);
+  return lines;
+}
+
+function describeIcgAstNode(node) {
+  if (node.type === "Identifier") return "Identifier: " + node.name;
+  if (node.type === "Literal") return "Literal: " + node.value;
+  if (node.type === "BinaryExpression") return "BinaryExpression: " + node.operator;
+  return node.type;
+}
+
+function astEdgeLabel(node, index) {
+  if (node.type === "IfStatement") return ["condition", "then", "else"][index] ?? "child";
+  if (node.type === "VariableDeclaration") return index === 0 ? "name" : "value";
+  if (node.type === "Assignment") return index === 0 ? "target" : "value";
+  if (node.type === "OutputStatement") return "value";
+  if (node.type === "BinaryExpression") return index === 0 ? "left" : "right";
+  if (node.type === "Program" || node.type === "Block") return "statement";
+  return "child";
+}
+
+// AST pointers use left/right for binary operands and child/next for ordered child lists.
+function generatePointerAst(ast) {
+  const nodes = [];
+  let nextId = 0;
+  const visit = (sourceNode) => {
+    const node = {
+      id: "n" + ++nextId,
+      label: describeIcgAstNode(sourceNode),
+      left: null,
+      right: null,
+      child: null,
+      next: null,
+      children: [],
+      edgeLabels: [],
+    };
+    nodes.push(node);
+    for (const [index, childSource] of sourceNode.children.entries()) {
+      const child = visit(childSource);
+      node.children.push(child);
+      node.edgeLabels.push(astEdgeLabel(sourceNode, index));
+    }
+    if (sourceNode.type === "BinaryExpression") {
+      node.left = node.children[0]?.id ?? null;
+      node.right = node.children[1]?.id ?? null;
+    } else if (node.children.length) {
+      node.child = node.children[0].id;
+      node.children.forEach((child, index) => {
+        child.next = node.children[index + 1]?.id ?? null;
+      });
+    }
+    return node;
+  };
+  const root = visit(ast);
+  return { nodes, root };
+}
+
+// DAG interning reuses structurally identical expressions and accumulates attached labels.
+function generateExpressionDag(ast) {
+  const nodes = [];
+  const interned = new Map();
+  const versions = new Map();
+  let region = 0;
+  const intern = (op, left = null, right = null) => {
+    const key = JSON.stringify([op, left, right]);
+    if (interned.has(key)) return interned.get(key);
+    const node = { id: "d" + (nodes.length + 1), op, left, right, labels: [] };
+    nodes.push(node);
+    interned.set(key, node);
+    return node;
+  };
+  const expression = (node) => {
+    if (node.type === "Literal") return intern("const " + node.value);
+    if (node.type === "Identifier") return intern("var " + node.name + "@" + region + "." + (versions.get(node.name) ?? 0));
+    if (node.type === "ParenthesizedExpression") return expression(node.children[0]);
+    const left = expression(node.children[0]);
+    const right = expression(node.children[1]);
+    return intern(node.operator, left.id, right.id);
+  };
+  const attach = (node, label) => {
+    const root = expression(node);
+    if (!root.labels.includes(label)) root.labels.push(label);
+  };
+  const restoreVersions = (snapshot) => {
+    versions.clear();
+    for (const [name, version] of snapshot) versions.set(name, version);
+  };
+  const statements = (items) => {
+    for (const statement of items) {
+      if (statement.type === "VariableDeclaration") {
+        const [identifier, value] = statement.children;
+        attach(value, identifier.name + " (declaration)");
+        versions.set(identifier.name, (versions.get(identifier.name) ?? 0) + 1);
+      } else if (statement.type === "Assignment") {
+        const [identifier, value] = statement.children;
+        attach(value, identifier.name + " (assignment)");
+        versions.set(identifier.name, (versions.get(identifier.name) ?? 0) + 1);
+      } else if (statement.type === "OutputStatement") {
+        attach(statement.children[0], "likho");
+      } else if (statement.type === "IfStatement") {
+        const [condition, consequent, alternate] = statement.children;
+        attach(condition, "agar condition");
+        const incomingVersions = new Map(versions);
+        region += 1;
+        statements(consequent.children);
+        restoreVersions(incomingVersions);
+        region += 1;
+        if (alternate) statements(alternate.children);
+        restoreVersions(incomingVersions);
+        region += 1;
+      }
+    }
+  };
+  statements(ast.children);
+  return { nodes, roots: nodes.filter((node) => node.labels.length) };
+}
+
+function makeIcgSvgElement(name, attributes = {}) {
+  const element = document.createElementNS("http://www.w3.org/2000/svg", name);
+  for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
+  return element;
+}
+
+function renderIcgNode(svg, node, x, y, secondary = "") {
+  const width = 160;
+  const height = 54;
+  const group = makeIcgSvgElement("g");
+  const rect = makeIcgSvgElement("rect", {
+    x, y, width, height, rx: 4, fill: "var(--panel)", stroke: "var(--accent)", "stroke-width": 1.5,
+  });
+  const title = makeIcgSvgElement("title");
+  title.textContent = node.id + ": " + (node.label ?? node.op);
+  const primary = makeIcgSvgElement("text", {
+    x: x + width / 2, y: y + 22, "text-anchor": "middle", fill: "var(--text)", "font-size": 11, "font-weight": 600,
+  });
+  primary.textContent = node.id + " · " + (node.label ?? node.op).slice(0, 17);
+  const detail = makeIcgSvgElement("text", {
+    x: x + width / 2, y: y + 41, "text-anchor": "middle", fill: "var(--muted)", "font-size": 10,
+  });
+  detail.textContent = secondary.slice(0, 23);
+  group.append(rect, title, primary, detail);
+  svg.append(group);
+  return { width, height };
+}
+
+function renderPointerAstSvg(root) {
+  const gapX = 22;
+  const gapY = 48;
+  const nodeWidth = 160;
+  const nodeHeight = 54;
+  const layout = (node) => {
+    const children = node.children.map(layout);
+    const childrenWidth = children.reduce((sum, child) => sum + child.width, 0) + gapX * Math.max(0, children.length - 1);
+    return { node, children, width: Math.max(nodeWidth, childrenWidth), x: 0, y: 0 };
+  };
+  const tree = layout(root);
+  const place = (item, left, depth) => {
+    item.x = left + (item.width - nodeWidth) / 2;
+    item.y = 20 + depth * (nodeHeight + gapY);
+    const childrenWidth = item.children.reduce((sum, child) => sum + child.width, 0) + gapX * Math.max(0, item.children.length - 1);
+    let childLeft = left + (item.width - childrenWidth) / 2;
+    for (const child of item.children) {
+      place(child, childLeft, depth + 1);
+      childLeft += child.width + gapX;
+    }
+  };
+  place(tree, 20, 0);
+  const items = [];
+  const edges = [];
+  const collect = (item) => {
+    items.push(item);
+    item.children.forEach((child, index) => {
+      edges.push({ parent: item, child, label: item.node.edgeLabels[index] });
+      collect(child);
+    });
+  };
+  collect(tree);
+  const height = Math.max(100, ...items.map((item) => item.y + nodeHeight + 20));
+  const width = Math.max(360, tree.width + 40);
+  const svg = makeIcgSvgElement("svg", { viewBox: "0 0 " + width + " " + height, width, height, role: "img", "aria-label": "Pointer-linked abstract syntax tree" });
+  for (const { parent, child, label } of edges) {
+    const x1 = parent.x + nodeWidth / 2;
+    const y1 = parent.y + nodeHeight;
+    const x2 = child.x + nodeWidth / 2;
+    const y2 = child.y;
+    svg.append(makeIcgSvgElement("line", { x1, y1, x2, y2, stroke: "var(--muted)", "stroke-width": 1.5 }));
+    const edge = makeIcgSvgElement("text", { x: (x1 + x2) / 2, y: (y1 + y2) / 2, "text-anchor": "middle", fill: "var(--muted)", "font-size": 9 });
+    edge.textContent = label;
+    svg.append(edge);
+  }
+  for (const item of items) renderIcgNode(svg, item.node, item.x, item.y);
+  return svg;
+}
+
+function renderDagSvg(dag) {
+  if (!dag.nodes.length) return null;
+  const nodeById = new Map(dag.nodes.map((node) => [node.id, node]));
+  const ranks = new Map();
+  const rankOf = (node) => {
+    if (ranks.has(node.id)) return ranks.get(node.id);
+    const children = [node.left, node.right].filter(Boolean).map((id) => rankOf(nodeById.get(id)));
+    const rank = children.length ? Math.max(...children) + 1 : 0;
+    ranks.set(node.id, rank);
+    return rank;
+  };
+  dag.nodes.forEach(rankOf);
+  const layers = new Map();
+  for (const node of dag.nodes) {
+    const rank = ranks.get(node.id);
+    if (!layers.has(rank)) layers.set(rank, []);
+    layers.get(rank).push(node);
+  }
+  const maxRank = Math.max(...layers.keys());
+  const maxLayerSize = Math.max(...[...layers.values()].map((layer) => layer.length));
+  const width = Math.max(360, maxLayerSize * 182 + 36);
+  const height = (maxRank + 1) * 100 + 36;
+  const positions = new Map();
+  for (const [rank, layer] of layers) {
+    const layerWidth = layer.length * 182 - 22;
+    const startX = (width - layerWidth) / 2;
+    layer.forEach((node, index) => positions.set(node.id, {
+      x: startX + index * 182,
+      y: 18 + (maxRank - rank) * 100,
+    }));
+  }
+  const svg = makeIcgSvgElement("svg", { viewBox: "0 0 " + width + " " + height, width, height, role: "img", "aria-label": "Expression DAG with shared nodes" });
+  const markerId = "icg-dag-arrow-" + (++renderDagSvg.markerNumber);
+  const defs = makeIcgSvgElement("defs");
+  const marker = makeIcgSvgElement("marker", { id: markerId, markerWidth: 8, markerHeight: 8, refX: 7, refY: 3, orient: "auto", markerUnits: "strokeWidth" });
+  marker.append(makeIcgSvgElement("path", { d: "M0,0 L0,6 L7,3 z", fill: "var(--muted)" }));
+  defs.append(marker);
+  svg.append(defs);
+  for (const node of dag.nodes) {
+    for (const [pointer, childId] of [["left", node.left], ["right", node.right]]) {
+      if (!childId) continue;
+      const from = positions.get(node.id);
+      const to = positions.get(childId);
+      const offset = node.left === node.right ? pointer === "left" ? -12 : 12 : 0;
+      const startX = from.x + 80;
+      const startY = from.y + 54;
+      const endX = to.x + 80;
+      const endY = to.y;
+      const curve = "M" + startX + " " + startY + " C" + (startX + offset) + " " + (startY + 28) + " " + (endX + offset) + " " + (endY - 28) + " " + endX + " " + endY;
+      svg.append(makeIcgSvgElement("path", {
+        d: curve, fill: "none", stroke: "var(--muted)", "stroke-width": 1.5, "marker-end": "url(#" + markerId + ")",
+      }));
+      const label = makeIcgSvgElement("text", { x: (startX + endX) / 2 + offset, y: (startY + endY) / 2, "text-anchor": "middle", fill: "var(--muted)", "font-size": 9 });
+      label.textContent = pointer;
+      svg.append(label);
+    }
+  }
+  for (const node of dag.nodes) {
+    const position = positions.get(node.id);
+    renderIcgNode(svg, { ...node, label: node.op }, position.x, position.y, node.labels.join(", ") || "shared operand");
+  }
+  return svg;
+}
+renderDagSvg.markerNumber = 0;
+
+function renderIcgRepresentation(target, view) {
+  const section = document.createElement("section");
+  const heading = document.createElement("h2");
+  const description = document.createElement("p");
+  section.className = "icg-view";
+  heading.textContent = icgViewLabels[view];
+  description.className = "icg-description";
+  const showPlaceholder = () => {
+    const message = document.createElement("p");
+    message.className = "icg-placeholder";
+    message.textContent = "Compile a verified program to generate this representation.";
+    section.append(message);
+  };
+  if (view === "postfix") {
+    description.textContent = "Operands come first; operators follow. Conditional branches are shown as explicit jumps and labels.";
+    section.append(heading, description);
+    if (icgRepresentations.postfix === null) showPlaceholder();
+    else {
+      const rows = icgRepresentations.postfix.map(({ line, instruction }) => [String(line), instruction]);
+      const table = makeLabTable(["Line", "Postfix instruction"], rows.length ? rows : [["-", "No statements generated."]]);
+      table.classList.add("icg-table");
+      section.append(table);
+    }
+  } else if (view === "tac") {
+    description.textContent = "Three-address instructions remain the input to the existing optimizer and target-code generator.";
+    section.append(heading, description);
+    if (icgRepresentations.tac === null) showPlaceholder();
+    else {
+      const lines = icgRepresentations.tac.split("\n");
+      const table = makeLabTable(["Line", "Instruction"], lines.map((line, index) => [String(index + 1), line]));
+      table.classList.add("icg-table");
+      section.append(table);
+    }
+  } else if (view === "ast") {
+    description.textContent = "Binary operands use left/right pointers; ordered statement children use child/next pointers.";
+    section.append(heading, description);
+    if (!icgRepresentations.ast) showPlaceholder();
+    else {
+      const rows = icgRepresentations.ast.nodes.map((node) => [node.id, node.label, node.left ?? "-", node.right ?? "-", node.child ?? "-", node.next ?? "-"]);
+      const table = makeLabTable(["Node ID", "Operator / label", "Left", "Right", "Child", "Next"], rows);
+      table.classList.add("icg-table");
+      const graph = document.createElement("div");
+      graph.className = "icg-graph";
+      graph.append(renderPointerAstSvg(icgRepresentations.ast.root));
+      section.append(table, graph);
+    }
+  } else {
+    description.textContent = "Identical expression nodes are interned once; incoming edges and attached variable/output labels show reuse.";
+    section.append(heading, description);
+    if (!icgRepresentations.dag) showPlaceholder();
+    else {
+      const rows = icgRepresentations.dag.nodes.map((node) => [node.id, node.op, node.left ?? "-", node.right ?? "-", node.labels.join(", ") || "-"]);
+      const table = makeLabTable(["Node ID", "Op", "Left", "Right", "Attached labels / variables"], rows.length ? rows : [["-", "No expressions", "-", "-", "-"]]);
+      table.classList.add("icg-table");
+      const graph = document.createElement("div");
+      graph.className = "icg-graph";
+      const svg = renderDagSvg(icgRepresentations.dag);
+      if (svg) graph.append(svg);
+      else graph.textContent = "No expression nodes to display.";
+      section.append(table, graph);
+    }
+  }
+  target.replaceChildren(section);
+}
+
+function renderIcgView() {
+  for (const button of $("icg-subtabs").querySelectorAll("[data-icg-view]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.icgView === activeIcgView));
+  }
+  renderIcgRepresentation($("icg-view-content"), activeIcgView);
 }
 
 function optimizeIntermediateCode(instructions) {
@@ -1679,7 +2065,13 @@ function compileProgram() {
   debugState = buildDebugTrace(verifiedAst);
   const intermediate = generateIntermediateCode(verifiedAst);
   const optimized = optimizeIntermediateCode(intermediate);
-  panels.intermediate = renderIntermediateCode(intermediate);
+  icgRepresentations = {
+    postfix: generatePostfixNotation(verifiedAst),
+    tac: renderIntermediateCode(intermediate),
+    ast: generatePointerAst(verifiedAst),
+    dag: generateExpressionDag(verifiedAst),
+  };
+  panels.intermediate = icgRepresentations.tac;
   panels.optimized = renderIntermediateCode(optimized);
   panels.assembly = generateAssembly(optimized);
   $("icg-status").textContent = "Generated";
@@ -1692,6 +2084,7 @@ function compileProgram() {
   $("pipeline-status").dataset.state = "complete";
   $("run").disabled = false;
   $("step").disabled = false;
+  renderIcgView();
   switchTab("intermediate");
 }
 
@@ -1855,6 +2248,12 @@ for (const [id, label] of tabs) {
   $("console-tabs").append(button);
 }
 $("console-tabs").append($("expand-screen"));
+$("icg-subtabs").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-icg-view]");
+  if (!button) return;
+  activeIcgView = button.dataset.icgView;
+  renderIcgView();
+});
 $("console-tabs").addEventListener("keydown", (event) => {
   const index = tabs.findIndex(([id]) => id === activeTab);
   const targets = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: tabs.length - 1 };

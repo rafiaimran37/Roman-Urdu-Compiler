@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="RomanC reserved words, syntax, examples, and loop control-flow guide.">
+  <title>RomanC Language Guide</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="guide-page">
+  <header class="guide-header">
+    <span class="mark" aria-hidden="true">&gt;_</span>
+    <strong>RomanC Language Guide</strong>
+    <a href="index.html">Back to IDE</a>
+  </header>
+  <main class="guide-main">
+    <section class="guide-intro">
+      <h1>RomanC, at a glance</h1>
+      <p>A compact reference for the language implemented by this compiler: its reserved words, statements, operators, comments, and control flow.</p>
+    </section>
+
+    <section class="guide-section" aria-labelledby="reserved-words">
+      <h2 id="reserved-words">Reserved words</h2>
+      <p>These are the four words currently recognized as RomanC keywords. They are lowercase and cannot be used as variable names.</p>
+      <table class="guide-table">
+        <thead><tr><th scope="col">Word</th><th scope="col">Meaning</th><th scope="col">Example</th></tr></thead>
+        <tbody>
+          <tr><td><code>adad</code></td><td>Declares a numeric variable.</td><td><code>adad count = 0;</code></td></tr>
+          <tr><td><code>agar</code></td><td>Starts a conditional statement.</td><td><code>agar (count &gt; 0) { ... }</code></td></tr>
+          <tr><td><code>warna</code></td><td>Provides the alternate branch for an <code>agar</code>.</td><td><code>} warna { ... }</code></td></tr>
+          <tr><td><code>likho</code></td><td>Writes an expression to program output.</td><td><code>likho(count);</code></td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="guide-section" aria-labelledby="comments">
+      <h2 id="comments">Comments</h2>
+      <p>Comments are ignored by the scanner and do not become parser tokens.</p>
+      <pre class="guide-code"><code>// A single-line comment
+adad total = 4; // Comments can follow code
+
+/* A block comment
+   can span multiple lines. */
+likho(total);</code></pre>
+    </section>
+
+    <section class="guide-section" aria-labelledby="statements">
+      <h2 id="statements">Statements and examples</h2>
+      <div class="guide-columns">
+        <div>
+          <h3>Declaration and assignment</h3>
+          <pre class="guide-code"><code>// Declare first, then update the value.
+adad score = 72;
+score = score + 5;
+likho(score);</code></pre>
+        </div>
+        <div>
+          <h3>Conditional branches</h3>
+          <pre class="guide-code"><code>// The condition selects one branch.
+adad marks = 78;
+agar (marks &gt;= 50) {
+  likho("Pass");
+} warna {
+  likho("Try again");
+}</code></pre>
+        </div>
+      </div>
+      <p>Declarations use <code>adad name = expression;</code>. Assignments use <code>name = expression;</code>. Conditions and arithmetic expressions can use parentheses.</p>
+    </section>
+
+    <section class="guide-section" aria-labelledby="operators">
+      <h2 id="operators">Operators</h2>
+      <table class="guide-table">
+        <thead><tr><th scope="col">Group</th><th scope="col">Operators</th><th scope="col">Purpose</th></tr></thead>
+        <tbody>
+          <tr><td>Arithmetic</td><td><code>+ - * / %</code></td><td>Add, subtract, multiply, divide, and remainder.</td></tr>
+          <tr><td>Comparison</td><td><code>== != &lt; &gt; &lt;= &gt;=</code></td><td>Compare two values in a condition.</td></tr>
+          <tr><td>Assignment</td><td><code>=</code></td><td>Initialize or update a variable.</td></tr>
+        </tbody>
+      </table>
+      <p>Multiplication, division, and remainder bind more tightly than addition and subtraction. Comparisons are evaluated after arithmetic.</p>
+    </section>
+
+    <section class="guide-section" aria-labelledby="loops">
+      <h2 id="loops">Loop logic</h2>
+      <p class="guide-callout"><strong>Loops are not implemented in the current RomanC parser.</strong> The compiler does not yet reserve a loop keyword, so the example below is planning pseudocode only and will not compile in the IDE.</p>
+      <p>A typical condition-controlled loop follows four steps: initialize a counter before the loop, check the condition, execute the body while it is true, then update the counter before checking again. If the condition is false at the first check, the body runs zero times.</p>
+      <pre class="guide-code"><code>// Illustrative pseudocode only; jabtak is not a RomanC keyword.
+adad count = 0;
+jabtak (count &lt; 3) {
+  likho(count);
+  count = count + 1;
+}
+
+// Expected output: 0, then 1, then 2</code></pre>
+      <p class="guide-note">For a future executable loop, RomanC would need matching changes in every parser, semantic analysis, intermediate-code generation, and runtime/debug stepping. Until then, use repeated statements or conditionals for code the current compiler can analyze.</p>
+    </section>
+  </main>
+</body>
+</html>
