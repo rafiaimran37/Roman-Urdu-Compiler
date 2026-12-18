@@ -17,7 +17,7 @@ const starterFiles = {
     "",
   ].join("\n"),
   "functions.rc": "// Add reusable RomanC functions here.\n",
-  "grammar.cfg": "Program → Statement*\nStatement → Declaration | Output\n",
+  "grammar.cfg": "Program → Statement*\nStatement → Declaration | Assignment | Conditional | Loop | Output\n",
 };
 
 function readStorage(key, fallback) {
@@ -73,8 +73,8 @@ let lastSymbols = [];
 let editorFontSize = 13;
 let constantFolding = readStorage("romanc-constant-folding", true);
 let debugState = { steps: [], index: 0, env: {}, output: [] };
-const keywords = new Set(["adad", "agar", "warna", "likho"]);
-const pattern = /(?<comment>\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(?<string>"(?:\\[^\r\n]|[^"\\\r\n])*")|(?<number>\d+(?:\.\d+)?)|(?<identifier>[A-Za-z_]\w*)|(?<operator>==|!=|<=|>=|&&|\|\||[=+\-*/%<>!])|(?<delimiter>[()[\]{},;])|(?<space>\s+)|(?<invalid>[\s\S])/g;
+const keywords = new Set(["adad", "ashariya", "harf", "khali", "agar", "warna", "jabtak", "har", "wapas", "chuno", "halat", "aam", "roko", "aglay", "sach", "jhoot", "likho", "parho"]);
+const pattern = /(?<comment>\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(?<string>"(?:\\[^\r\n]|[^"\\\r\n])*")|(?<number>\d+(?:\.\d+)?)|(?<identifier>[A-Za-z_]\w*)|(?<operator>\+\+|==|!=|<=|>=|&&|\|\||[=+\-*/%<>!])|(?<delimiter>[()[\]{},;])|(?<space>\s+)|(?<invalid>[\s\S])/g;
 
 function scan(text) {
   return Array.from(text.matchAll(pattern), (match) => {
@@ -100,9 +100,15 @@ function syncScroll() {
   $("highlight").scrollLeft = source.scrollLeft;
 }
 
+let autoCpp = readStorage("romanc-auto-cpp", true);
+
+function editorText() {
+  return autoCpp && activeFile.endsWith(".rc") ? annotateExample(source.value, "live") : source.value;
+}
+
 function renderSource() {
   const layer = document.createDocumentFragment();
-  const tokens = activeFile.endsWith(".rc") ? scan(source.value) : [{ value: source.value }];
+  const tokens = activeFile.endsWith(".rc") ? scan(editorText()) : [{ value: source.value }];
   for (const { kind, value } of tokens) {
     if (["keyword", "number", "string", "comment", "invalid"].includes(kind)) {
       const span = document.createElement("span");
@@ -127,7 +133,9 @@ function updateCursor() {
 
 function openFile(name) {
   activeFile = name;
-  source.value = files.get(name);
+  const saved = files.get(name);
+  source.value = name.endsWith(".rc") ? annotateExample(saved, "strip") : saved;
+  $("cpp-comments").hidden = !name.endsWith(".rc");
   source.setSelectionRange(0, 0);
   source.scrollTop = source.scrollLeft = 0;
   for (const id of ["editor-file", "status-file"]) $(id).textContent = name;
@@ -252,6 +260,13 @@ function analyzeSemantics(ast) {
         checkExpression(expression, scope);
       } else if (statement.type === "OutputStatement") {
         checkExpression(statement.children[0], scope);
+      } else if (statement.type === "Loop") {
+        const [condition, body, init, update] = statement.children;
+        const loop = { parent: scope, name: "loop", symbols: new Map() };
+        if (init) checkStatements([init], loop);
+        checkExpression(condition, loop);
+        if (update) checkStatements([update], loop);
+        checkStatements(body.children, { parent: loop, name: "block", symbols: new Map() });
       } else if (statement.type === "IfStatement") {
         const [condition, ...blocks] = statement.children;
         checkExpression(condition, scope);
@@ -391,6 +406,9 @@ function parseTokensRecursiveDescent(tokens, trace) {
       leave();
       return result;
     }
+    if (token.value === "jabtak" || token.value === "har") {
+      return parseLoop(token, current, fail, take, parseStatement, parseExpression, parseBlock);
+    }
     if (token.value === "agar") {
       enter("parseIfStatement()");
       position += 1;
@@ -424,17 +442,12 @@ function parseTokensRecursiveDescent(tokens, trace) {
       enter("parseAssignment()");
       position += 1;
       record("match(identifier " + token.value + ")");
-      const identifier = token;
-      take("=");
-      const expression = parseExpression();
+      const result = parseUpdate(token, current, take, parseExpression);
       take(";");
-      const result = node("Assignment", { offset: token.offset }, [
-        node("Identifier", { name: identifier.value, offset: identifier.offset }), expression,
-      ]);
       leave();
       return result;
     }
-    fail("Expected a declaration, assignment, conditional, or output statement");
+    fail("Expected a declaration, assignment, loop, conditional, or output statement");
   };
 
   enter("parseProgram()");
@@ -450,6 +463,50 @@ function makeAstNode(type, properties = {}, children = []) {
   return { type, ...properties, children };
 }
 
+function loopUpdate(id, expression) {
+  return makeAstNode("Assignment", { offset: id.offset }, [
+    makeAstNode("Identifier", { name: id.value, offset: id.offset }), expression,
+  ]);
+}
+
+// Postfix updates are statements, so their old value is never consumed.
+function makeUpdate(id, tail) {
+  if (tail.value !== "++") return loopUpdate(id, tail);
+  return loopUpdate(id, makeAstNode("BinaryExpression", { operator: "+", offset: tail.offset }, [
+    makeAstNode("Identifier", { name: id.value, offset: id.offset }),
+    makeAstNode("Literal", { value: "1", offset: tail.offset }),
+  ]));
+}
+
+function parseUpdate(id, peek, take, parseExpression) {
+  if (peek()?.value === "++") return makeUpdate(id, take("++"));
+  take("=");
+  return makeUpdate(id, parseExpression());
+}
+
+function parseLoop(token, peek, fail, take, parseStatement, parseExpression, parseBlock) {
+  take(token.value);
+  take("(");
+  const counted = token.value === "har";
+  let init, update;
+  if (counted) {
+    if (peek()?.value !== "adad") fail("Expected adad in har initializer");
+    init = parseStatement();
+  }
+  const condition = parseExpression();
+  if (counted) {
+    take(";");
+    const id = peek();
+    if (id?.kind !== "identifier") fail("Expected an identifier in har update");
+    take(id.value);
+    update = parseUpdate(id, peek, take, parseExpression);
+  }
+  take(")");
+  const children = [condition, parseBlock()];
+  if (counted) children.push(init, update);
+  return makeAstNode("Loop", { offset: token.offset }, children);
+}
+
 function createRomanGrammar() {
   const rules = [];
   const add = (lhs, rhs, build) => rules.push({ lhs, rhs, build, label: lhs + " -> " + (rhs.length ? rhs.join(" ") : "epsilon") });
@@ -459,14 +516,19 @@ function createRomanGrammar() {
   add("StmtList", [], () => []);
   add("Statement", ["Decl"], ([statement]) => statement);
   add("Statement", ["Assignment"], ([statement]) => statement);
+  add("Statement", ["jabtak", "(", "Expr", ")", "Block"], ([token, , condition, , body]) =>
+    makeAstNode("Loop", { offset: token.offset }, [condition, body]));
+  add("Statement", ["har", "(", "Decl", "Expr", ";", "Update", ")", "Block"], (v) =>
+    makeAstNode("Loop", { offset: v[0].offset }, [v[3], v[7], v[2], v[5]]));
   add("Statement", ["IfStmt"], ([statement]) => statement);
   add("Statement", ["Output"], ([statement]) => statement);
   add("Decl", ["adad", "$ID", "=", "Expr", ";"], (values) => makeAstNode("VariableDeclaration", { offset: values[0].offset }, [
     makeAstNode("Identifier", { name: values[1].value, offset: values[1].offset }), values[3],
   ]));
-  add("Assignment", ["$ID", "=", "Expr", ";"], (values) => makeAstNode("Assignment", { offset: values[0].offset }, [
-    makeAstNode("Identifier", { name: values[0].value, offset: values[0].offset }), values[2],
-  ]));
+  add("Assignment", ["Update", ";"], ([update]) => update);
+  add("Update", ["$ID", "UpdateTail"], ([id, tail]) => makeUpdate(id, tail));
+  add("UpdateTail", ["=", "Expr"], ([, expr]) => expr);
+  add("UpdateTail", ["++"], ([token]) => token);
   add("IfStmt", ["agar", "(", "Expr", ")", "Block", "ElseOpt"], (values) => makeAstNode("IfStatement", { offset: values[0].offset }, values[5] ? [values[2], values[4], values[5]] : [values[2], values[4]]));
   add("ElseOpt", ["warna", "Block"], ([, block]) => block);
   add("ElseOpt", [], () => null);
@@ -855,6 +917,9 @@ function parseTokensOperatorPrecedence(tokens, trace) {
       take(";");
       return makeAstNode("VariableDeclaration", { offset: token.offset }, [makeAstNode("Identifier", { name: identifier.value, offset: identifier.offset }), expression]);
     }
+    if (token.value === "jabtak" || token.value === "har") {
+      return parseLoop(token, () => tokens[position], message => parserError(tokens, position, message), take, parseStatement, parseExpression, parseBlock);
+    }
     if (token.value === "agar") {
       position += 1;
       take("(");
@@ -874,10 +939,9 @@ function parseTokensOperatorPrecedence(tokens, trace) {
     }
     if (token.kind === "identifier") {
       position += 1;
-      take("=");
-      const expression = parseExpression();
+      const result = parseUpdate(token, () => tokens[position], take, parseExpression);
       take(";");
-      return makeAstNode("Assignment", { offset: token.offset }, [makeAstNode("Identifier", { name: token.value, offset: token.offset }), expression]);
+      return result;
     }
     parserError(tokens, position, "Expected a RomanC statement");
   };
@@ -1069,6 +1133,7 @@ function renderVisualAst(ast) {
     });
   };
   const edgeLabel = (node, index) => {
+    if (node.type === "Loop") return ["condition", "body", "initializer", "update"][index];
     if (node.type === "IfStatement") return ["condition", "if-body", "else-body"][index] ?? "body";
     if (node.type === "Program" || node.type === "Block") return "body";
     if (node.type === "VariableDeclaration") return index === 0 ? "name" : "value";
@@ -1114,6 +1179,14 @@ function renderVisualAst(ast) {
 
 const examplePrograms = [
   {
+    name: "Count up with jabtak",
+    source: "adad i = 1;\njabtak (i <= 5) {\n  likho(i);\n  i = i + 1;\n}\n",
+  },
+  {
+    name: "Sum with har",
+    source: "adad total = 0;\nhar (adad i = 1; i <= 5; i = i + 1) {\n  total = total + i;\n}\nlikho(total);\n",
+  },
+  {
     name: "Grade Check (agar/warna)",
     source: 'adad marks = 78;\nagar (marks >= 50) {\n  likho("Pass");\n} warna {\n  likho("Fail");\n}\n',
   },
@@ -1130,6 +1203,52 @@ const examplePrograms = [
     source: "likho(total);\n",
   },
 ];
+
+// Use lexer tokens so strings and existing comments retain their original text.
+// Keep generated text outside the textarea so it never changes caret or parser offsets.
+// Strip matching annotations when reopening an exported or previously saved file.
+function annotateExample(text, mode = "export") {
+  const cpp = { adad: "int", agar: "if", warna: "else", jabtak: "while", har: "for" };
+  const lines = text.split("\n");
+  const rows = lines.map(() => []);
+  let row = 0;
+  for (const token of scan(text)) {
+    token.value.split("\n").forEach((value, i) => {
+      if (i) row++;
+      if (value) rows[row].push({ kind: token.kind, value });
+    });
+  }
+  return lines.map((line, i) => {
+    const tokens = rows[i];
+    if (tokens.some(t => t.kind === "invalid" || t.value.startsWith("/*") ||
+        (t.kind === "comment" && !t.value.startsWith("//")))) return line;
+    const comment = tokens.find(t => t.kind === "comment")?.value || "";
+    const code = line.slice(0, line.length - comment.length).trimEnd();
+    if (!/[;{}]$/.test(code)) return line;
+    const syntax = tokens.filter(t => !["space", "comment"].includes(t.kind));
+    const depth = syntax.reduce((n, t) => n + (t.value === "(") - (t.value === ")"), 0);
+    if (depth !== 0) return line;
+    const translated = tokens.filter(t => t.kind !== "comment")
+      .map(t => t.kind === "keyword" ? cpp[t.value] ?? t.value : t.value).join("").trim();
+    const equivalent = translated.replace(/^likho\s*\((.*)\)\s*;$/, "std::cout << ($1) << '\\n';");
+    const previous = comment.slice(2).trimStart();
+    const exact = previous === equivalent || previous.startsWith(equivalent + "  //");
+    const oldInt = /^int\s+\w+\s*=/.test(previous) &&
+      previous.replace(/\s|;$/g, "") === equivalent.replace(/\s|;$/g, "");
+    if (mode === "strip") {
+      const suffix = "  //" + equivalent;
+      if (comment.endsWith(suffix)) return line.slice(0, -suffix.length);
+      if (exact) return code + previous.slice(equivalent.length);
+      return oldInt ? code : line;
+    }
+    if (mode === "live") {
+      if (exact || oldInt || comment.endsWith("  //" + equivalent)) return line;
+      return line + (comment ? "  //" : " //") + equivalent;
+    }
+    if (exact) return code + " //" + previous;
+    return code + " //" + equivalent + (comment && !oldInt ? "  " + comment : "");
+  }).join("\n");
+}
 
 function makeDrawerCard(title, content, tag = "p") {
   const card = document.createElement("section");
@@ -1179,7 +1298,7 @@ function makeLabSection(title, content) {
 
 function firstStatementTokens(tokens) {
   if (!tokens.length) return [];
-  if (tokens[0].value !== "agar") {
+  if (!["agar", "jabtak", "har"].includes(tokens[0].value)) {
     const end = tokens.findIndex(({ value }) => value === ";");
     return tokens.slice(0, end === -1 ? tokens.length : end + 1);
   }
@@ -1276,11 +1395,11 @@ function buildDfaSvg() {
 
 function renderParsingLab(body) {
   const firstFollow = [
-    ["Program", "adad, identifier, agar, likho, epsilon", "end of input"],
-    ["Stmt", "adad, identifier, agar, likho", "adad, identifier, agar, likho, }, end of input"],
-    ["Decl", "adad", "adad, identifier, agar, likho, }, end of input"],
-    ["IfStmt", "agar", "adad, identifier, agar, likho, }, end of input"],
-    ["Output", "likho", "adad, identifier, agar, likho, }, end of input"],
+    ["Program", "adad, identifier, jabtak, har, agar, likho, epsilon", "end of input"],
+    ["Stmt", "adad, identifier, jabtak, har, agar, likho", "adad, identifier, jabtak, har, agar, likho, }, end of input"],
+    ["Decl", "adad", "adad, identifier, jabtak, har, agar, likho, }, end of input"],
+    ["IfStmt", "agar", "adad, identifier, jabtak, har, agar, likho, }, end of input"],
+    ["Output", "likho", "adad, identifier, jabtak, har, agar, likho, }, end of input"],
     ["Expr", "number, string, identifier, (", "), ;"],
     ["Term", "number, string, identifier, (", "*, /, %, +, -, comparisons, ), ;"],
     ["Factor", "number, string, identifier, (", "*, /, %, +, -, comparisons, ), ;"],
@@ -1430,9 +1549,11 @@ function renderDrawer(screen) {
     }
   } else if (screen === "reference") {
     body.append(
+      Object.assign(document.createElement("a"), { href: "words.html", target: "_blank", rel: "noopener", textContent: "All 16 reserved words and built-ins ↗" }),
+      makeDrawerCard("Loops", "jabtak (i < 5) { i++; }\nhar (adad i = 0; i < 5; i++) { likho(i); }", "pre"),
       makeDrawerCard("Keywords", "adad  Declare a numeric variable\nagar  Begin a conditional\nwarna  Alternate conditional branch\nlikho  Print a value", "pre"),
       makeDrawerCard("Operators", "+  Addition     -  Subtraction\n*  Multiplication     /  Division\n%  Remainder\n==  Equal     !=  Not equal\n<  Less than     >  Greater than\n<=  Less than or equal\n>=  Greater than or equal", "pre"),
-      makeDrawerCard("Grammar", "Declaration: adad <identifier> = <expr>;\nAssignment: <identifier> = <expr>;\nConditional: agar (<expr>) { <statements> } warna { <statements> }\nOutput: likho(<expr>);\nExpressions: comparisons, + -, * / %, literals, names, ( <expr> )", "pre"),
+      makeDrawerCard("Grammar", "Declaration: adad <identifier> = <expr>;\nAssignment: <identifier> = <expr>; or <identifier>++;\nConditional: agar (<expr>) { <statements> } warna { <statements> }\nOutput: likho(<expr>);\nExpressions: comparisons, + -, * / %, literals, names, ( <expr> )", "pre"),
     );
   } else if (screen === "settings") {
     const fontSetting = document.createElement("label");
@@ -1520,11 +1641,16 @@ function generateIntermediateCode(ast) {
   const instructions = [];
   let temporary = 0;
   let label = 0;
-  const nextTemporary = () => "t" + ++temporary;
+  let names = new Map();
+  const nextTemporary = () => {
+    let name;
+    do { name = "t" + ++temporary; } while (names.has(name));
+    return name;
+  };
   const nextLabel = () => "L" + ++label;
   const lowerExpression = (node) => {
     if (node.type === "Literal") return literalOperand(node);
-    if (node.type === "Identifier") return { kind: "symbol", value: node.name };
+    if (node.type === "Identifier") return { kind: "symbol", value: names.get(node.name) };
     if (node.type === "ParenthesizedExpression") return lowerExpression(node.children[0]);
     const [leftNode, rightNode] = node.children;
     const result = nextTemporary();
@@ -1537,14 +1663,33 @@ function generateIntermediateCode(ast) {
     });
     return { kind: "symbol", value: result };
   };
-  const lowerStatements = (statements) => {
+  const lowerStatements = (statements, scope = new Map(names)) => {
+    const outer = names;
+    names = scope;
     for (const statement of statements) {
       if (statement.type === "VariableDeclaration" || statement.type === "Assignment" || statement.type === "AssignmentStatement") {
         const [identifier, expression] = statement.children;
-        instructions.push({ type: "assign", target: identifier.name, value: lowerExpression(expression) });
+        const value = lowerExpression(expression);
+        if (statement.type === "VariableDeclaration") {
+          const name = identifier.name;
+          names.set(name, names.has(name) ? name + "." + identifier.offset : name);
+        }
+        instructions.push({ type: "assign", target: names.get(identifier.name), value });
       } else if (statement.type === "OutputStatement" || statement.type === "PrintStatement") {
         instructions.push({ type: "param", value: lowerExpression(statement.children[0]) });
         instructions.push({ type: "call", name: "likho", count: 1 });
+      } else if (statement.type === "Loop") {
+        const [condition, body, init, update] = statement.children;
+        const start = nextLabel(), end = nextLabel();
+        const enclosing = names;
+        names = new Map(names);
+        if (init) lowerStatements([init], names);
+        instructions.push({ type: "label", label: start });
+        instructions.push({ type: "ifFalse", condition: lowerExpression(condition), label: end });
+        lowerStatements(body.children);
+        if (update) lowerStatements([update]);
+        names = enclosing;
+        instructions.push({ type: "goto", label: start }, { type: "label", label: end });
       } else if (statement.type === "IfStatement") {
         const [condition, consequent, alternate] = statement.children;
         const elseLabel = nextLabel();
@@ -1559,6 +1704,7 @@ function generateIntermediateCode(ast) {
         }
       }
     }
+    names = outer;
   };
   lowerStatements(ast.children);
   return instructions;
@@ -1676,7 +1822,11 @@ function generateAssembly(instructions) {
 
 function compileProgram() {
   if (!verifiedAst) return;
-  debugState = buildDebugTrace(verifiedAst);
+  try {
+    debugState = buildDebugTrace(verifiedAst);
+  } catch (error) {
+    debugState = { steps: [], error: error.message };
+  }
   const intermediate = generateIntermediateCode(verifiedAst);
   const optimized = optimizeIntermediateCode(intermediate);
   panels.intermediate = renderIntermediateCode(intermediate);
@@ -1691,7 +1841,7 @@ function compileProgram() {
   $("pipeline-status").textContent = "Compiled";
   $("pipeline-status").dataset.state = "complete";
   $("run").disabled = false;
-  $("step").disabled = false;
+  $("step").disabled = Boolean(debugState.error);
   switchTab("intermediate");
 }
 
@@ -1732,6 +1882,7 @@ function buildDebugTrace(ast) {
     }
   };
   const record = (label, scope, output = null) => {
+    if (state.steps.length >= 20000) throw new RangeError("Execution stopped after 20,000 steps. Check loop conditions and updates.");
     state.steps.push({ label, env: visibleValues(scope), output });
   };
   const execute = (statements, scope) => {
@@ -1749,6 +1900,17 @@ function buildDebugTrace(ast) {
       } else if (statement.type === "OutputStatement" || statement.type === "PrintStatement") {
         const value = String(evaluate(statement.children[0], scope));
         record("likho(" + value + ")", scope, value);
+      } else if (statement.type === "Loop") {
+        const [condition, body, init, update] = statement.children;
+        const loop = { parent: scope, values: Object.create(null) };
+        if (init) execute([init], loop);
+        while (true) {
+          const result = Boolean(evaluate(condition, loop));
+          record((init ? "har" : "jabtak") + " (...) -> " + result, loop);
+          if (!result) break;
+          execute(body.children, { parent: loop, values: Object.create(null) });
+          if (update) execute([update], loop);
+        }
       } else if (statement.type === "IfStatement") {
         const [condition, consequent, alternate] = statement.children;
         const result = Boolean(evaluate(condition, scope));
@@ -1790,54 +1952,12 @@ function stepProgram() {
 
 function runProgram() {
   if (!verifiedAst) return;
-  const outputs = [];
-  const globalScope = { parent: null, values: new Map() };
-  const findScope = (scope, name) => {
-    for (let current = scope; current; current = current.parent) {
-      if (current.values.has(name)) return current;
-    }
-    throw new Error('Variable "' + name + '" is not available at runtime.');
-  };
-  const evaluate = (node, scope) => {
-    if (node.type === "Literal") return literalOperand(node).value;
-    if (node.type === "Identifier") return findScope(scope, node.name).values.get(node.name);
-    if (node.type === "ParenthesizedExpression") return evaluate(node.children[0], scope);
-    const [leftNode, rightNode] = node.children;
-    const left = evaluate(leftNode, scope);
-    const right = evaluate(rightNode, scope);
-    switch (node.operator) {
-      case "+": return left + right;
-      case "-": return left - right;
-      case "*": return left * right;
-      case "/": return left / right;
-      case "%": return left % right;
-      case "==": return left === right;
-      case "!=": return left !== right;
-      case "<": return left < right;
-      case ">": return left > right;
-      case "<=": return left <= right;
-      case ">=": return left >= right;
-      default: throw new Error("Unsupported operator " + node.operator);
-    }
-  };
-  const execute = (statements, scope) => {
-    for (const statement of statements) {
-      if (statement.type === "VariableDeclaration") {
-        const [identifier, initializer] = statement.children;
-        scope.values.set(identifier.name, evaluate(initializer, scope));
-      } else if (statement.type === "Assignment" || statement.type === "AssignmentStatement") {
-        const [identifier, expression] = statement.children;
-        findScope(scope, identifier.name).values.set(identifier.name, evaluate(expression, scope));
-      } else if (statement.type === "OutputStatement" || statement.type === "PrintStatement") {
-        outputs.push(String(evaluate(statement.children[0], scope)));
-      } else if (statement.type === "IfStatement") {
-        const [condition, consequent, alternate] = statement.children;
-        const branch = evaluate(condition, scope) ? consequent : alternate;
-        if (branch) execute(branch.children, { parent: scope, values: new Map() });
-      }
-    }
-  };
-  execute(verifiedAst.children, globalScope);
+  if (debugState.error) {
+    panels.terminal = debugState.error;
+    switchTab("terminal");
+    return;
+  }
+  const outputs = debugState.steps.filter(step => step.output !== null).map(step => step.output);
   panels.terminal = "> Running " + activeFile + "...\n" +
     (outputs.length ? outputs.join("\n") + "\n" : "") +
     "[Process exited with code 0]";
@@ -1929,6 +2049,26 @@ consoleResizer.addEventListener("dblclick", () => {
   workbench.style.setProperty("--console-height", Math.abs(current - compact) < Math.abs(current - expanded) ? expanded + "px" : compact + "px");
 });
 
+function updateCppButton() {
+  $("cpp-comments").textContent = "Auto C++ " + (autoCpp ? "on" : "off");
+  $("cpp-comments").setAttribute("aria-pressed", String(autoCpp));
+}
+updateCppButton();
+$("cpp-comments").addEventListener("click", () => {
+  autoCpp = !autoCpp;
+  store("romanc-auto-cpp", autoCpp);
+  updateCppButton();
+  renderSource();
+  source.focus();
+});
+
+source.addEventListener("copy", event => {
+  if (!autoCpp || !activeFile.endsWith(".rc") || !event.clipboardData) return;
+  if (source.selectionStart !== 0 || source.selectionEnd !== source.value.length) return;
+  event.clipboardData.setData("text/plain", editorText());
+  event.preventDefault();
+});
+
 source.addEventListener("input", () => {
   files.set(activeFile, source.value);
   renderSource();
@@ -1950,7 +2090,7 @@ $("import-file").addEventListener("change", async (event) => {
   }
 });
 $("download").addEventListener("click", () => {
-  const url = URL.createObjectURL(new Blob([source.value], { type: "text/plain" }));
+  const url = URL.createObjectURL(new Blob([editorText()], { type: "text/plain" }));
   const link = document.createElement("a");
   link.href = url;
   link.download = activeFile;

@@ -172,3 +172,5 @@ footer { border-top: 1px solid var(--edge); gap: 12px; font-size: 11px; }
   #studio-drawer.drawer-wide { width: min(340px, calc(100vw - 60px)); }
   .project { display: none; }
 }
+
+.titlebar a, .drawer-body a { color: inherit; text-underline-offset: 3px; }
