@@ -19,6 +19,7 @@
     <button id="open-file">Open…</button>
     <input id="import-file" type="file" accept=".rc,.cfg,.json,.tac,.asm,.txt" hidden>
     <button id="download">Download</button>
+    <a class="guide-link" href="language-guide.html">Language Guide</a>
     <label class="control">Parser
       <select id="parser">
         <option>LL(1)</option><option>Recursive Descent</option><option>SLR(1)</option>
@@ -72,7 +73,24 @@
       <div id="console-resizer" class="console-resizer" title="Drag to resize console"></div>
       <section class="console" aria-label="Developer console">
         <div id="console-tabs" class="console-tabs" role="tablist" aria-label="Console views"><button id="expand-screen" type="button" title="Expand Screen" aria-label="Expand Screen">⤢</button></div>
-        <div id="console-content" role="tabpanel" tabindex="0"><pre id="console-output"></pre><div id="ast-visual" hidden></div></div>
+        <div id="console-content" role="tabpanel" tabindex="0">
+          <div id="icg-panel" class="icg-panel" hidden>
+            <div id="icg-subtabs" class="icg-subtabs">
+              <div class="icg-tab-group" role="group" aria-label="Linear Form">
+                <span class="icg-category">Linear Form</span>
+                <button type="button" data-icg-view="postfix" aria-pressed="false">Postfix Notation</button>
+                <button type="button" data-icg-view="tac" aria-pressed="true">Three-Address Code</button>
+              </div>
+              <div class="icg-tab-group" role="group" aria-label="Tree Form">
+                <span class="icg-category">Tree Form</span>
+                <button type="button" data-icg-view="ast" aria-pressed="false">AST with Pointers</button>
+                <button type="button" data-icg-view="dag" aria-pressed="false">Directed Acyclic Graph</button>
+              </div>
+            </div>
+            <div id="icg-view-content"></div>
+          </div>
+          <pre id="console-output"></pre><div id="ast-visual" hidden></div>
+        </div>
       </section>
     </div>
   </main>
