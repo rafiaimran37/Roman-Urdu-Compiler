@@ -8,7 +8,8 @@ vm.runInNewContext(app.slice(0, app.indexOf("for (const [id, label] of tabs)", a
 const { scan, parseTokens, analyzeSemantics, generateIntermediateCode, optimizeIntermediateCode,
   generateAssembly, buildDebugTrace, annotateExample, examples } = context;
 
-for (const mode of ["LL(1)", "Recursive Descent", "Operator Precedence", "SLR(1)", "CLR(1)", "LALR(1)", "LR(0)", "Shift-Reduce"]) {
+const modes = ["LL(1)", "Recursive Descent", "Operator Precedence", "SLR(1)", "CLR(1)", "LALR(1)", "LR(0)", "Shift-Reduce"];
+for (const mode of modes) {
   function compile(code) {
     const tokens = scan(code).filter(t => !["space", "comment"].includes(t.kind));
     const ast = parseTokens(tokens, mode);
@@ -65,3 +66,15 @@ assert.equal(annotateExample(live("adad a = 3; // note"), "strip"), "adad a = 3;
 assert.equal(live('likho("https://a");'), "likho(\"https://a\"); //std::cout << (\"https://a\") << '\\n';");
 assert.equal(live("/*\nadad a = 10;\n*/"), "/*\nadad a = 10;\n*/");
 console.log("Live C++ annotations passed");
+
+const reference = fs.readFileSync(__dirname + "/words.html", "utf8");
+const words = [...reference.matchAll(/<tr><td><code>(\w+)<\/code><\/td><td>(\w+)<\/td>/g)];
+assert.equal(new Set(words.map(row => row[1])).size, 32);
+for (const [, word, cpp] of words) {
+  assert.equal(scan(word)[0].kind, "keyword");
+  assert.equal(scan(word + "1")[0].kind, "identifier");
+  assert.equal(live(word + ";"), word + "; //" + cpp + ";");
+  const tokens = scan("adad " + word + " = 1;").filter(t => t.kind !== "space");
+  for (const mode of modes) assert.throws(() => parseTokens(tokens, mode), { name: "SyntaxError" }, mode + " " + word);
+}
+console.log("32 reserved words passed");

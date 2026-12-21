@@ -73,7 +73,42 @@ let lastSymbols = [];
 let editorFontSize = 13;
 let constantFolding = readStorage("romanc-constant-folding", true);
 let debugState = { steps: [], index: 0, env: {}, output: [] };
-const keywords = new Set(["adad", "ashariya", "harf", "khali", "agar", "warna", "jabtak", "har", "wapas", "chuno", "halat", "aam", "roko", "aglay", "sach", "jhoot", "likho", "parho"]);
+const cppKeywords = {
+  adad: "int",
+  ashariya: "float",
+  harf: "char",
+  khali: "void",
+  agar: "if",
+  warna: "else",
+  jabtak: "while",
+  har: "for",
+  wapas: "return",
+  chuno: "switch",
+  halat: "case",
+  aam: "default",
+  roko: "break",
+  aglay: "continue",
+  sach: "true",
+  jhoot: "false",
+  mantiqi: "bool",
+  dugna: "double",
+  chhota: "short",
+  lamba: "long",
+  nishandar: "signed",
+  benishan: "unsigned",
+  mustaqil: "const",
+  karo: "do",
+  dhancha: "struct",
+  ginti: "enum",
+  nayanaam: "typedef",
+  hajm: "sizeof",
+  sakin: "static",
+  bahari: "extern",
+  mushtarka: "union",
+  jao: "goto",
+};
+const keywords = new Set(Object.keys(cppKeywords));
+const builtins = new Set(["likho", "parho"]);
 const pattern = /(?<comment>\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(?<string>"(?:\\[^\r\n]|[^"\\\r\n])*")|(?<number>\d+(?:\.\d+)?)|(?<identifier>[A-Za-z_]\w*)|(?<operator>\+\+|==|!=|<=|>=|&&|\|\||[=+\-*/%<>!])|(?<delimiter>[()[\]{},;])|(?<space>\s+)|(?<invalid>[\s\S])/g;
 
 function scan(text) {
@@ -82,7 +117,7 @@ function scan(text) {
     return {
       value: match[0],
       offset: match.index,
-      kind: kind === "identifier" && keywords.has(match[0]) ? "keyword" : kind,
+      kind: kind === "identifier" && (keywords.has(match[0]) || builtins.has(match[0])) ? "keyword" : kind,
     };
   });
 }
@@ -1208,7 +1243,6 @@ const examplePrograms = [
 // Keep generated text outside the textarea so it never changes caret or parser offsets.
 // Strip matching annotations when reopening an exported or previously saved file.
 function annotateExample(text, mode = "export") {
-  const cpp = { adad: "int", agar: "if", warna: "else", jabtak: "while", har: "for" };
   const lines = text.split("\n");
   const rows = lines.map(() => []);
   let row = 0;
@@ -1229,7 +1263,7 @@ function annotateExample(text, mode = "export") {
     const depth = syntax.reduce((n, t) => n + (t.value === "(") - (t.value === ")"), 0);
     if (depth !== 0) return line;
     const translated = tokens.filter(t => t.kind !== "comment")
-      .map(t => t.kind === "keyword" ? cpp[t.value] ?? t.value : t.value).join("").trim();
+      .map(t => t.kind === "keyword" ? cppKeywords[t.value] ?? t.value : t.value).join("").trim();
     const equivalent = translated.replace(/^likho\s*\((.*)\)\s*;$/, "std::cout << ($1) << '\\n';");
     const previous = comment.slice(2).trimStart();
     const exact = previous === equivalent || previous.startsWith(equivalent + "  //");
@@ -1549,7 +1583,7 @@ function renderDrawer(screen) {
     }
   } else if (screen === "reference") {
     body.append(
-      Object.assign(document.createElement("a"), { href: "words.html", target: "_blank", rel: "noopener", textContent: "All 16 reserved words and built-ins ↗" }),
+      Object.assign(document.createElement("a"), { href: "words.html", target: "_blank", rel: "noopener", textContent: "All 32 reserved words and built-ins ↗" }),
       makeDrawerCard("Loops", "jabtak (i < 5) { i++; }\nhar (adad i = 0; i < 5; i++) { likho(i); }", "pre"),
       makeDrawerCard("Keywords", "adad  Declare a numeric variable\nagar  Begin a conditional\nwarna  Alternate conditional branch\nlikho  Print a value", "pre"),
       makeDrawerCard("Operators", "+  Addition     -  Subtraction\n*  Multiplication     /  Division\n%  Remainder\n==  Equal     !=  Not equal\n<  Less than     >  Greater than\n<=  Less than or equal\n>=  Greater than or equal", "pre"),
