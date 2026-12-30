@@ -95,6 +95,10 @@ select { color: var(--text); }
 .drawer-setting { display: grid; gap: 6px; margin: 8px 0 14px; color: var(--muted); }
 .drawer-setting input[type="range"] { width: 100%; accent-color: var(--accent); }
 .drawer-setting input[type="checkbox"] { accent-color: var(--accent); }
+.parser-lab-tabs, .parser-lab-choices { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.parser-lab-tabs button[aria-selected="true"], .parser-lab-choices button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); background: var(--selection); }
+.parser-lab-table-scroll { max-width: 100%; overflow-x: auto; }
+.parser-lab-table-scroll .lab-table { min-width: 760px; }
 .lab-table { width: 100%; border-collapse: collapse; table-layout: auto; font-size: 11px; }
 .lab-table th, .lab-table td { padding: 4px 5px; border-bottom: 1px solid var(--edge); text-align: left; vertical-align: top; }
 .lab-table th { color: var(--text); font-weight: 600; }
@@ -147,12 +151,17 @@ h2 { display: flex; justify-content: space-between; align-items: center; gap: 6p
 .icg-view h2 { padding: 0 0 4px; color: var(--text); font-size: 14px; text-transform: none; letter-spacing: 0; }
 .icg-description, .icg-placeholder { margin: 0 0 12px; color: var(--muted); }
 .icg-placeholder { padding: 14px 0; }
+.icg-dag-empty { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--edge); border-radius: 4px; background: var(--panel); }
 .icg-table { width: 100%; min-width: 540px; border-collapse: collapse; table-layout: auto; }
 .icg-table th, .icg-table td { padding: 7px 9px; border-bottom: 1px solid var(--edge); text-align: left; vertical-align: top; }
 .icg-table th { color: var(--text); font-weight: 600; }
 .icg-table td { color: var(--muted); font-family: var(--mono); overflow-wrap: anywhere; }
 .icg-graph { max-width: 100%; margin-top: 12px; overflow: auto; border: 1px solid var(--edge); border-radius: 4px; background: var(--base); }
 .icg-graph svg { display: block; min-width: max-content; }
+.icg-graph-toolbar { display: flex; justify-content: flex-end; margin: 8px 0 6px; }
+.icg-graph-toolbar button { padding: 5px 8px; border: 1px solid var(--edge); border-radius: 4px; background: var(--bar); color: var(--muted); font-size: 11px; }
+.icg-graph-toolbar button[aria-pressed="true"] { border-color: var(--accent); color: var(--text); background: var(--selection); }
+.icg-ast-fit svg { min-width: 360px; max-width: 100%; height: auto; }
 .icg-modal-content { min-width: 0; }
 .icg-modal-content .icg-table { min-width: 680px; }
 #ast-visual { min-width: max-content; min-height: max-content; padding: 12px; }
