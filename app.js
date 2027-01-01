@@ -71,6 +71,7 @@ let icgRepresentations = { postfix: null, tac: null, ast: null, dag: null };
 let verifiedAst = null;
 let lastAst = null;
 let lastParseInfo = null;
+let lastParserArtifacts = null;
 let lastSymbols = [];
 let editorFontSize = 13;
 let constantFolding = readStorage("romanc-constant-folding", true);
@@ -686,6 +687,8 @@ function parseTokensLL1(tokens, grammar, trace) {
       table.get(rule.lhs).set(terminal, rule);
     }
   }
+  const artifacts = { table, rules: grammar.rules };
+  lastParserArtifacts = artifacts;
   const stack = [
     { type: "terminal", symbol: "$" },
     { type: "symbol", symbol: "Program", parent: null, index: 0 },
@@ -723,7 +726,7 @@ function parseTokensLL1(tokens, grammar, trace) {
       stack.push({ type: grammar.nonterminals.has(symbol) ? "symbol" : "terminal", symbol, parent: frame, index });
     }
   }
-  return { ast: root, trace, metrics: { steps: trace.length, states: 0, calls: 0, mode: "predictive table" } };
+  return { ast: root, trace, artifacts, metrics: { steps: trace.length, states: 0, calls: 0, mode: "predictive table" } };
 }
 
 function parseTokensLR(tokens, grammar, parser, trace) {
@@ -812,7 +815,8 @@ function parseTokensLR(tokens, grammar, parser, trace) {
   };
 
   const mode = parser === "CLR(1)" || parser === "LALR(1)";
-  let states = buildCollection(mode);
+  const canonicalStates = buildCollection(mode);
+  let states = canonicalStates;
   if (parser === "LALR(1)") states = mergeLALR(states);
   const terminals = new Set([...grammar.terminals, "$", "$ID", "$NUM", "$STR"]);
   const actions = states.map(() => new Map());
@@ -842,6 +846,8 @@ function parseTokensLR(tokens, grammar, parser, trace) {
     }
   });
 
+  const artifacts = { states, canonicalStates, actions, rules, conflicts, parser };
+  lastParserArtifacts = artifacts;
   const stateStack = [0];
   const valueStack = [];
   let position = 0;
@@ -870,7 +876,7 @@ function parseTokensLR(tokens, grammar, parser, trace) {
       traceRow(trace, "States " + stateStack.join(" ") + " | Symbols " + valueStack.map((value) => value.type ?? value.value).join(" "), tokens, position, "Reduce by Rule " + rule.label);
     } else {
       traceRow(trace, stackLabel, tokens, position, "Accept");
-      return { ast: valueStack.at(-1), trace, metrics: { steps: trace.length, states: states.length, calls: reductions, conflicts: conflicts.length, mode: parser === "CLR(1)" ? "canonical LR(1) lookahead" : parser === "LALR(1)" ? "merged LR(1) lookahead" : parser === "SLR(1)" ? "FOLLOW-set lookahead" : parser === "LR(0)" ? "compact LR(0) states" : "shift-reduce states" } };
+      return { ast: valueStack.at(-1), trace, artifacts, metrics: { steps: trace.length, states: states.length, calls: reductions, conflicts: conflicts.length, mode: parser === "CLR(1)" ? "canonical LR(1) lookahead" : parser === "LALR(1)" ? "merged LR(1) lookahead" : parser === "SLR(1)" ? "FOLLOW-set lookahead" : parser === "LR(0)" ? "compact LR(0) states" : "shift-reduce states" } };
     }
   }
   parserError(tokens, position, "Parser step limit exceeded");
@@ -1006,6 +1012,7 @@ function parseTokensOperatorPrecedence(tokens, trace) {
 
 function parseTokens(tokens, parser = $("parser").value) {
   const trace = [];
+  lastParserArtifacts = null;
   let result;
   try {
     if (parser === "Recursive Descent") {
@@ -1017,10 +1024,10 @@ function parseTokens(tokens, parser = $("parser").value) {
     } else {
       result = parseTokensLR(tokens, createRomanGrammar(), parser, trace);
     }
-    lastParseInfo = { parser, ...result.metrics, trace };
+    lastParseInfo = { parser, ...result.metrics, trace, artifacts: result.artifacts ?? lastParserArtifacts };
     return result.ast;
   } catch (error) {
-    lastParseInfo = { parser, steps: trace.length, states: error.states ?? 0, calls: 0, mode: parser, trace, error };
+    lastParseInfo = { parser, steps: trace.length, states: error.states ?? 0, calls: 0, mode: parser, trace, error, artifacts: lastParserArtifacts };
     throw error;
   }
 }
@@ -1385,6 +1392,324 @@ function buildParsingTrace(tokens, parser) {
   return lastParseInfo?.trace ?? [];
 }
 
+function grammarSetRows(grammar) {
+  return [...grammar.nonterminals].map((name) => [
+    name,
+    [...grammar.first.get(name)].join(", ") || "∅",
+    [...grammar.follow.get(name)].join(", ") || "∅",
+  ]);
+}
+
+function makePreformattedLabTable(headers, rows) {
+  const table = makeLabTable(headers, rows);
+  table.classList.add("studio-table");
+  return table;
+}
+
+function predictiveGrammarConflicts(grammar) {
+  const entries = new Map();
+  for (const rule of grammar.rules) {
+    const first = grammar.firstSequence(rule.rhs);
+    const lookaheads = new Set(first.result);
+    if (first.nullable) for (const terminal of grammar.follow.get(rule.lhs)) lookaheads.add(terminal);
+    for (const terminal of lookaheads) {
+      const key = rule.lhs + "\u0000" + terminal;
+      if (!entries.has(key)) entries.set(key, []);
+      entries.get(key).push(rule.label);
+    }
+  }
+  return [...entries].filter(([, rules]) => rules.length > 1).map(([key, rules]) => {
+    const [nonterminal, lookahead] = key.split("\u0000");
+    return [nonterminal, lookahead, rules.join(" | ")];
+  });
+}
+
+function leftRecursionRows(grammar) {
+  const recursive = grammar.rules.filter((rule) => rule.rhs[0] === rule.lhs);
+  if (!recursive.length) {
+    return [["Active RomanC grammar", "No productions begin with their own non-terminal.", "No rewrite required; the active grammar is unchanged."]];
+  }
+  const rows = [];
+  for (const nonterminal of new Set(recursive.map(({ lhs }) => lhs))) {
+    const recursiveRules = recursive.filter((rule) => rule.lhs === nonterminal);
+    const baseRules = grammar.rules.filter((rule) => rule.lhs === nonterminal && rule.rhs[0] !== nonterminal);
+    const helper = nonterminal + "′";
+    rows.push([
+      nonterminal,
+      recursiveRules.map((rule) => rule.label).concat(baseRules.map((rule) => rule.label)).join("\n"),
+      baseRules.map((rule) => nonterminal + " -> " + (rule.rhs.length ? rule.rhs.join(" ") + " " : "") + helper).concat([
+        helper + " -> " + recursiveRules.map((rule) => rule.rhs.slice(1).join(" ") + " " + helper).join(" | ") + " | epsilon",
+      ]).join("\n"),
+    ]);
+  }
+  return rows;
+}
+
+function formatLrItem(item, rules, lookahead) {
+  const rule = rules[item.production];
+  const rhs = [...rule.rhs];
+  rhs.splice(item.dot, 0, "·");
+  return rule.lhs + " -> " + (rhs.join(" ") || "·") + (lookahead ? ", " + item.lookahead : "");
+}
+
+function lrCollectionRows(artifacts, lookahead) {
+  if (!artifacts) return [["—", "Run Analyze to generate the LR collection.", "—"]];
+  return artifacts.states.map((state, index) => [
+    "I" + index,
+    state.items.map((item) => formatLrItem(item, artifacts.rules, lookahead)).join("\n"),
+    [...state.transitions].map(([symbol, target]) => symbol + " → I" + target).join(", ") || "—",
+  ]);
+}
+
+function lrTableRows(artifacts) {
+  if (!artifacts) return [["—", "—", "—"]];
+  return artifacts.actions.map((actions, index) => {
+    const action = [...actions].map(([symbol, item]) => {
+      if (item.type === "shift") return symbol + ": S" + item.state;
+      if (item.type === "reduce") return symbol + ": r" + item.production + " (" + artifacts.rules[item.production].label + ")";
+      return symbol + ": Accept";
+    }).join("\n") || "—";
+    const goto = [...artifacts.states[index].transitions]
+      .filter(([symbol]) => artifacts.rules.some((rule) => rule.lhs === symbol))
+      .map(([symbol, target]) => symbol + ": " + target).join("\n") || "—";
+    return [String(index), action, goto];
+  });
+}
+
+function llTableRows(grammar, artifacts) {
+  const entries = [];
+  if (artifacts?.table) {
+    for (const [name, row] of artifacts.table) {
+      for (const [lookahead, rule] of row) entries.push([name, lookahead, rule.label]);
+    }
+    return entries;
+  }
+  for (const rule of grammar.rules) {
+    const first = grammar.firstSequence(rule.rhs);
+    const lookaheads = new Set(first.result);
+    if (first.nullable) for (const lookahead of grammar.follow.get(rule.lhs)) lookaheads.add(lookahead);
+    for (const lookahead of lookaheads) entries.push([rule.lhs, lookahead, rule.label]);
+  }
+  return entries;
+}
+
+function renderParserSteps(body, parser = $("parser").value, container = null) {
+  const parserGroups = [
+    { id: "top-down", label: "Top-Down Parsers", parsers: ["Recursive Descent", "LL(1)"] },
+    { id: "bottom-up", label: "Bottom-Up Parsers", parsers: ["Operator Precedence", "SLR(1)", "CLR(1)", "LALR(1)"] },
+  ];
+  const activeGroup = parserGroups.find((group) => group.parsers.includes(parser)) ?? parserGroups[0];
+  if (!container) {
+    container = document.createElement("div");
+    container.className = "parser-lab-content";
+    body.append(container);
+  }
+  container.replaceChildren();
+  const lab = container;
+  const groupTabs = document.createElement("div");
+  groupTabs.className = "parser-lab-tabs";
+  groupTabs.setAttribute("role", "tablist");
+  groupTabs.setAttribute("aria-label", "Parser strategy");
+  for (const group of parserGroups) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.setAttribute("role", "tab");
+    button.setAttribute("aria-selected", String(group.id === activeGroup.id));
+    button.textContent = group.label;
+    button.addEventListener("click", () => {
+      const selected = group.parsers.includes(parser) ? parser : group.parsers[0];
+      $("parser").value = selected;
+      updateParser();
+      renderParserSteps(body, selected, container);
+    });
+    groupTabs.append(button);
+  }
+  const parserChoices = document.createElement("div");
+  parserChoices.className = "parser-lab-choices";
+  parserChoices.setAttribute("role", "group");
+  parserChoices.setAttribute("aria-label", activeGroup.label);
+  for (const name of activeGroup.parsers) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.setAttribute("aria-pressed", String(name === parser));
+    button.textContent = name;
+    button.addEventListener("click", () => {
+      $("parser").value = name;
+      updateParser();
+      renderParserSteps(body, name, container);
+    });
+    parserChoices.append(button);
+  }
+  lab.append(groupTabs, parserChoices);
+
+  const grammar = createRomanGrammar();
+  const tokens = scan(source.value).filter(({ kind }) => kind !== "space" && kind !== "comment");
+  let parsedAst = null;
+  try {
+    parsedAst = parseTokens(tokens, parser);
+  } catch {
+    // Keep the parser's partial trace and generated tables for the syntax-error view.
+  }
+  const info = lastParseInfo;
+  const trace = info?.trace ?? [];
+  const artifacts = info?.artifacts ?? null;
+  const successful = Boolean(parsedAst) && !info?.error;
+  const traceTable = makePreformattedLabTable(["Step", "Stack", "Input", "Action / Rule"], trace);
+  const tree = successful ? formatAstTree(parsedAst) : "Parse tree is unavailable until the input is accepted.";
+  const firstFollow = makeLabTable(["Non-Terminal", "FIRST", "FOLLOW"], grammarSetRows(grammar));
+  const conflicts = artifacts?.conflicts?.length
+    ? artifacts.conflicts.map(({ state, terminal }) => ["I" + state, terminal, "Parser action conflict"])
+    : predictiveGrammarConflicts(grammar);
+  const ambiguity = conflicts.length
+    ? "The active grammar produced conflicts for this parser: " + conflicts.map(([, terminal]) => terminal).join(", ") + ". A conflict is evidence to investigate, but is not by itself proof of ambiguity."
+    : "No ambiguity-related parser conflicts were found for the active RomanC grammar and current input. This conflict check is diagnostic, not a formal proof of unambiguity.";
+  const recursionRows = leftRecursionRows(grammar);
+  const determinism = conflicts.length
+    ? "The active grammar has overlapping predictive choices. Left factoring or a different parser strategy is needed for the reported lookaheads."
+    : "No overlapping FIRST/FOLLOW predictive choices were found in the active grammar; no left-factoring transformation is required.";
+  const syntaxStatus = info?.error ? "Stopped: " + info.error.message : successful ? "Accepted input with " + trace.length + " trace steps." : "Analyze the source to populate parser output.";
+
+  if (parser === "Recursive Descent" || parser === "LL(1)") {
+    lab.append(
+      makeLabSection("Step 1 · Ambiguity check", makeDrawerCard("Active grammar and parser result", ambiguity)),
+      makeLabSection("Step 2 · Left recursion check / removal", makePreformattedLabTable(
+        ["Non-Terminal", "Before", "After"],
+        recursionRows,
+      )),
+      makeLabSection("Step 3 · Deterministic grammar check", makeDrawerCard(
+        "Predictive choices",
+        determinism + (conflicts.length ? "\n" + conflicts.map(([name, lookahead, rules]) => name + " / " + lookahead + ": " + rules).join("\n") : ""),
+      )),
+    );
+    if (parser === "LL(1)") {
+      lab.append(makeLabSection("Step 4 · FIRST and FOLLOW", firstFollow));
+      lab.append(makeLabSection("Step 5 · LL(1) Parsing Table M", makePreformattedLabTable(
+        ["Non-Terminal", "Lookahead", "Production"],
+        llTableRows(grammar, artifacts),
+      )));
+      lab.append(makeLabSection("Step 6 · Stack implementation trace", traceTable));
+      lab.append(makeLabSection("Step 7 · Parse Tree from the current parse", makeDrawerCard("Accepted parser result", tree, "pre")));
+    } else {
+      const functionRows = [["main()", tokens.length ? tokens[0].value : "$", "parseProgram(); accept only when input == '$'"]];
+      trace.filter(([, , , action]) => action.startsWith("enter ")).forEach(([, , input, action]) => {
+        functionRows.push([action.slice("enter ".length), input, "Called for the active input"]);
+      });
+      lab.append(makeLabSection("Step 4 · Recursive-descent functions", makePreformattedLabTable(
+        ["Function call", "Current input", "Logic / result"],
+        functionRows,
+      )));
+      lab.append(makeLabSection("Step 5 · LL(1) table", makeDrawerCard(
+        "Not used by Recursive Descent",
+        "Recursive Descent selects its function from the current lookahead; it does not consult an LL(1) parsing table.",
+      )));
+      lab.append(makeLabSection("Step 6 · Function-call and input trace", traceTable));
+      lab.append(makeLabSection("Step 7 · Parse Tree from the current parse", makeDrawerCard("Accepted parser result", tree, "pre")));
+    }
+  } else if (parser === "Operator Precedence") {
+    const terminals = ["==", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "(", ")", "id", "$"];
+    const precedence = { "==": 1, "!=": 1, "<": 1, ">": 1, "<=": 1, ">=": 1, "+": 2, "-": 2, "*": 3, "/": 3, "%": 3 };
+    const relation = (left, right) => {
+      if (left === "$" && right === "$") return "Accept";
+      if (left === "$" || left === "(" && right !== ")") return "<";
+      if (right === "$" || right === ")" && left !== "(" || left === "id" && right !== "id") return ">";
+      if (left === "(" && right === ")") return "=";
+      if (left === "id" || left === ")") return ">";
+      if (right === "id" || right === "(") return "<";
+      return precedence[left] < precedence[right] ? "<" : ">";
+    };
+    const tableRows = terminals.map((left) => [left, ...terminals.map((right) => relation(left, right))]);
+    const relationTableContainer = document.createElement("div");
+    relationTableContainer.className = "parser-lab-table-scroll";
+    relationTableContainer.append(makeLabTable(["Stack ↓ / Input →", ...terminals], tableRows));
+    const operatorRules = [
+      { lhs: "E", alternatives: [["E", "+", "T"], ["E", "-", "T"], ["T"]] },
+      { lhs: "T", alternatives: [["T", "*", "F"], ["T", "/", "F"], ["F"]] },
+      { lhs: "F", alternatives: [["(", "E", ")"], ["id"]] },
+    ];
+    const operatorNonterminals = new Set(operatorRules.map(({ lhs }) => lhs));
+    const operatorProductions = operatorRules.flatMap(({ lhs, alternatives }) => alternatives.map((rhs) => ({ lhs, rhs })));
+    const hasEpsilon = operatorProductions.some(({ rhs }) => rhs.length === 0);
+    const hasAdjacentVariables = operatorProductions.some(({ rhs }) =>
+      rhs.some((symbol, index) => operatorNonterminals.has(symbol) && operatorNonterminals.has(rhs[index + 1])),
+    );
+    const operatorGrammarRows = operatorRules.map(({ lhs, alternatives }) => [
+      lhs,
+      lhs + " -> " + alternatives.map((rhs) => rhs.join(" ") || "epsilon").join(" | "),
+    ]);
+    lab.append(
+      makeLabSection("Step 1 · Ambiguity and operator-grammar check", makeLabTable(["Grammar check", "Active expression grammar"], [
+        ["Parser result", syntaxStatus],
+        ["Ambiguity / conflicts", ambiguity],
+        ...operatorGrammarRows.map(([lhs, production]) => ["Production " + lhs, production]),
+        ["Epsilon productions", hasEpsilon ? "Present; conversion is required." : "None in the expression grammar."],
+        ["Adjacent non-terminals", hasAdjacentVariables ? "Present; conversion is required." : "None in the expression grammar."],
+        ["Grammar conversion", hasEpsilon || hasAdjacentVariables ? "Convert the active grammar to operator form before applying precedence relations." : "No conversion from a non-operator grammar is required."],
+      ])),
+      makeLabSection("Step 2 · Operator Relational Table", relationTableContainer),
+      makeLabSection("Step 3 · Stack implementation trace", traceTable),
+      makeLabSection("Step 4 · Parse Tree from the current reductions", makeDrawerCard("Accepted parser result", tree, "pre")),
+    );
+  } else {
+    const canonical = artifacts?.canonicalStates ?? artifacts?.states ?? [];
+    const augmented = "S′ -> Program\n" + grammar.rules.map((rule) => rule.label).join("\n");
+    const canonicalArtifacts = artifacts ? { ...artifacts, states: canonical } : null;
+    lab.append(
+      makeLabSection("Step 1 · Grammar and ambiguity check", makeDrawerCard("Current parse result", syntaxStatus + "\n" + ambiguity)),
+      makeLabSection("Step 2 · Augmented grammar", makeDrawerCard("S′ -> Program", augmented, "pre")),
+      makeLabSection(
+        "Step 3 · Canonical collection of " + (parser === "CLR(1)" || parser === "LALR(1)" ? "LR(1)" : "LR(0)") + " items",
+        makeLabSection("CLOSURE(I) adds productions after the dot; GOTO(I, X) advances the dot to construct DFA transitions.", makePreformattedLabTable(
+          ["State", "Items", "GOTO transitions"],
+          lrCollectionRows(canonicalArtifacts, parser === "CLR(1)" || parser === "LALR(1)"),
+        )),
+      ),
+    );
+    if (parser === "LALR(1)" && artifacts) {
+      const groups = new Map();
+      canonical.forEach((state, index) => {
+        const core = [...new Set(state.items.map(({ production, dot }) => production + "/" + dot))].sort().join("|");
+        if (!groups.has(core)) groups.set(core, []);
+        groups.get(core).push(index);
+      });
+      const merged = [...groups.values()].filter((group) => group.length > 1).map((group, index) => [
+        "Merged " + index,
+        group.map((state) => "I" + state).join(", "),
+        [...new Set(group.flatMap((state) => canonical[state].items.map((item) => item.lookahead)))].sort().join(", "),
+      ]);
+      lab.append(makeLabSection("Step 4 · LALR merged states", makeLabTable(
+        ["Merged core", "Canonical CLR states", "Combined lookaheads"],
+        merged.length ? merged : [["No merge", "All states have distinct LR(0) cores", "—"]],
+      )));
+    }
+    if (parser === "SLR(1)") {
+      const slrContents = document.createElement("div");
+      slrContents.append(
+        makeLabSection("FIRST and FOLLOW sets", firstFollow),
+        makeLabSection("SLR(1) Parsing Table", makePreformattedLabTable(
+        ["State", "Action (Shift / Reduce / Accept)", "Goto"],
+        lrTableRows(artifacts),
+        )),
+      );
+      lab.append(makeLabSection("Step 4 · FIRST/FOLLOW and SLR(1) Parsing Table", slrContents));
+    } else if (parser === "LALR(1)") {
+      lab.append(makeLabSection("Step 5 · LALR(1) Parsing Table", makePreformattedLabTable(
+        ["State", "Action (Shift / Reduce / Accept)", "Goto"],
+        lrTableRows(artifacts),
+      )));
+    } else {
+      lab.append(makeLabSection("Step 4 · " + parser + " Parsing Table", makePreformattedLabTable(
+      ["State", "Action (Shift / Reduce / Accept)", "Goto"],
+      lrTableRows(artifacts),
+    )));
+    }
+    const traceStep = parser === "LALR(1)" ? 6 : parser === "SLR(1)" ? 5 : 5;
+    const treeStep = traceStep + 1;
+    lab.append(makeLabSection("Step " + traceStep + " · Stack implementation trace", traceTable));
+    lab.append(makeLabSection("Step " + treeStep + " · Parse Tree from the current reductions", makeDrawerCard("Accepted parser result", tree, "pre")));
+  }
+  lab.append(makeDrawerCard("Current result", syntaxStatus));
+}
+
 function buildDfaSvg() {
   const namespace = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(namespace, "svg");
@@ -1393,90 +1718,80 @@ function buildDfaSvg() {
     for (const [key, value] of Object.entries(attributes)) item.setAttribute(key, value);
     return item;
   };
-  svg.setAttribute("viewBox", "0 0 570 190");
+  svg.setAttribute("viewBox", "0 0 820 370");
   svg.setAttribute("role", "img");
   svg.setAttribute("aria-label", "Finite automaton for RomanC lexical tokens");
-  svg.setAttribute("width", "570");
-  svg.setAttribute("height", "190");
+  svg.setAttribute("width", "820");
+  svg.setAttribute("height", "370");
   const defs = element("defs");
   const marker = element("marker", { id: "dfa-arrow", markerWidth: 8, markerHeight: 8, refX: 6, refY: 3, orient: "auto", markerUnits: "strokeWidth" });
-  marker.append(element("path", { d: "M0,0 L0,6 L7,3 z", fill: "#64748b" }));
+  marker.append(element("path", { d: "M0,0 L0,6 L7,3 z", fill: "var(--muted)" }));
   defs.append(marker);
   svg.append(defs);
   const states = [
-    { id: "q0", x: 42, y: 112, start: true, final: false },
-    { id: "q1", x: 150, y: 48, final: true },
-    { id: "q2", x: 270, y: 48, final: true },
-    { id: "q3", x: 390, y: 48, final: true },
-    { id: "q4", x: 510, y: 112, final: true },
+    { id: "qID", y: 34, input: "letter / _" },
+    { id: "qNUM", y: 84, input: "digit" },
+    { id: "qSTR", y: 134, input: "quote" },
+    { id: "qOP", y: 184, input: "operator" },
+    { id: "qDEL", y: 234, input: "delimiter" },
+    { id: "qSLASH", y: 284, input: "/" },
+    { id: "qCOMMENT", y: 334, input: "// or /*" },
   ];
+  const start = element("circle", { cx: 45, cy: 184, r: 17, fill: "var(--panel)", stroke: "var(--accent)", "stroke-width": 2 });
+  svg.append(start);
+  const startLabel = element("text", { x: 45, y: 188, "text-anchor": "middle", fill: "var(--text)", "font-size": 10 });
+  startLabel.textContent = "q0";
+  svg.append(startLabel);
+  svg.append(element("line", { x1: 5, y1: 184, x2: 25, y2: 184, stroke: "var(--muted)", "stroke-width": 1.5, "marker-end": "url(#dfa-arrow)" }));
   const transitions = [
-    [42, 112, 150, 48, "[a-z_]", 89, 72],
-    [42, 112, 270, 48, "[0-9]", 155, 64],
-    [42, 112, 390, 48, '"', 220, 74],
-    [42, 112, 510, 112, "operator / delimiter", 276, 100],
+    ["qID", "Identifier; reserved-word lookup marks keywords", "[a-z_0-9]*"],
+    ["qNUM", "Number literal", "[0-9.]*"],
+    ["qSTR", "String literal", "escaped chars until closing quote"],
+    ["qOP", "Operator", "optional second char: =, &, |, +"],
+    ["qDEL", "Delimiter", "single character"],
+    ["qSLASH", "/ operator or comment prefix", "/ or * begins comment"],
+    ["qCOMMENT", "Line or block comment", "consume comment body"],
   ];
-  for (const [x1, y1, x2, y2, label, tx, ty] of transitions) {
-    svg.append(element("line", { x1: x1 + 20, y1: y1 - 8, x2: x2 - 22, y2: y2 + 5, stroke: "#64748b", "stroke-width": 1.5, "marker-end": "url(#dfa-arrow)" }));
-    const text = element("text", { x: tx, y: ty, "text-anchor": "middle", fill: "#334155", "font-size": 10 });
-    text.textContent = label;
-    svg.append(text);
-  }
-  for (const state of states) {
-    if (state.start) svg.append(element("line", { x1: 4, y1: state.y, x2: 18, y2: state.y, stroke: "#64748b", "stroke-width": 1.5, "marker-end": "url(#dfa-arrow)" }));
-    if (state.final) svg.append(element("circle", { cx: state.x, cy: state.y, r: 23, fill: "#cde4ff", stroke: "#5b8def", "stroke-width": 1.5 }));
-    svg.append(element("circle", { cx: state.x, cy: state.y, r: 19, fill: state.final ? "#cde4ff" : "#e2e8f0", stroke: state.final ? "#5b8def" : "#64748b", "stroke-width": 1.5 }));
-    const text = element("text", { x: state.x, y: state.y + 4, "text-anchor": "middle", fill: "#0f172a", "font-size": 11, "font-weight": 600 });
-    text.textContent = state.id;
-    svg.append(text);
-  }
-  const names = ["Identifier / Keyword", "Number", "String literal", "Operator / Delimiter"];
-  for (let index = 1; index < states.length; index += 1) {
-    const state = states[index];
-    const loop = element("path", { d: "M" + (state.x - 12) + " " + (state.y - 17) + " C" + (state.x - 22) + " " + (state.y - 43) + " " + (state.x + 22) + " " + (state.y - 43) + " " + (state.x + 12) + " " + (state.y - 17), fill: "none", stroke: "#64748b", "stroke-width": 1.2, "marker-end": "url(#dfa-arrow)" });
+  states.forEach((state, index) => {
+    const midX = 140;
+    const cy = 184;
+    const path = element("path", {
+      d: "M62 " + cy + " C105 " + cy + " 145 " + state.y + " 190 " + state.y,
+      fill: "none", stroke: "var(--muted)", "stroke-width": 1.5, "marker-end": "url(#dfa-arrow)",
+    });
+    svg.append(path);
+    const inputLabel = element("text", {
+      x: midX, y: (cy + state.y) / 2 - 3, "text-anchor": "middle",
+      fill: "var(--muted)", "font-size": 9,
+    });
+    inputLabel.textContent = state.input;
+    svg.append(inputLabel);
+
+    const x = 210;
+    const loop = element("path", {
+      d: "M" + (x + 13) + " " + (state.y - 8) + " C" + (x + 42) + " " + (state.y - 22) + " " + (x + 42) + " " + (state.y + 22) + " " + (x + 13) + " " + (state.y + 8),
+      fill: "none", stroke: "var(--muted)", "stroke-width": 1.2, "marker-end": "url(#dfa-arrow)",
+    });
     svg.append(loop);
-    const label = element("text", { x: state.x, y: state.y - 36, "text-anchor": "middle", fill: "#334155", "font-size": 9 });
-    label.textContent = index === 1 ? "[a-z_0-9]*" : index === 2 ? "[0-9.]*" : index === 3 ? "chars" : "operators";
-    svg.append(label);
-    const name = element("text", { x: state.x, y: state.y + 39, "text-anchor": "middle", fill: "#475569", "font-size": 9 });
-    name.textContent = names[index - 1];
-    svg.append(name);
-  }
+    const accepting = element("circle", { cx: x, cy: state.y, r: 19, fill: "var(--panel)", stroke: "var(--accent)", "stroke-width": 2 });
+    svg.append(accepting);
+    svg.append(element("circle", { cx: x, cy: state.y, r: 23, fill: "none", stroke: "var(--string)", "stroke-width": 1.5 }));
+    const stateText = element("text", { x, y: state.y + 3, "text-anchor": "middle", fill: "var(--text)", "font-size": 8, "font-weight": 600 });
+    stateText.textContent = state.id;
+    svg.append(stateText);
+
+    const result = element("text", { x: 260, y: state.y + 4, fill: "var(--text)", "font-size": 10 });
+    result.textContent = transitions[index][1];
+    svg.append(result);
+    const rule = element("text", { x: 570, y: state.y + 4, fill: "var(--muted)", "font-size": 9 });
+    rule.textContent = transitions[index][2];
+    svg.append(rule);
+  });
   return svg;
 }
 
 function renderParsingLab(body) {
-  const firstFollow = [
-    ["Program", "adad, ashariya, identifier, jabtak, har, agar, likho, epsilon", "end of input"],
-    ["Stmt", "adad, ashariya, identifier, jabtak, har, agar, likho", "adad, ashariya, identifier, jabtak, har, agar, likho, }, end of input"],
-    ["Decl", "adad, ashariya", "adad, ashariya, identifier, jabtak, har, agar, likho, }, end of input"],
-    ["IfStmt", "agar", "adad, ashariya, identifier, jabtak, har, agar, likho, }, end of input"],
-    ["Output", "likho", "adad, ashariya, identifier, jabtak, har, agar, likho, }, end of input"],
-    ["Expr", "number, string, identifier, (", "), ;"],
-    ["Term", "number, string, identifier, (", "*, /, %, +, -, comparisons, ), ;"],
-    ["Factor", "number, string, identifier, (", "*, /, %, +, -, comparisons, ), ;"],
-  ];
-  body.append(makeLabSection("FIRST & FOLLOW Sets", makeLabTable(["Non-Terminal", "FIRST", "FOLLOW"], firstFollow)));
-
-  const allTokens = activeFile.endsWith(".rc")
-    ? scan(source.value).filter(({ kind }) => kind !== "space" && kind !== "comment")
-    : [];
-  const traceTokens = firstStatementTokens(allTokens);
-  const trace = buildParsingTrace(traceTokens, $("parser").value);
-  body.append(makeLabSection("Live Parsing Trace", makeLabTable(["Step", "Stack", "Input", "Action"], trace)));
-  body.append(makeLabSection("Parser Comparison", makeLabTable(
-    ["Parser", "Strategy", "Notes"],
-    [
-      ["LL(1)", "Top-down", "Predictive table; no backtracking"],
-      ["Recursive Descent", "Top-down", "Handwritten procedure per rule"],
-      ["SLR(1)", "Bottom-up", "LR(0) items with FOLLOW reductions"],
-      ["LALR(1)", "Bottom-up", "Merged LR(1) lookahead states"],
-    ],
-  )));
-  body.append(makeLabSection("Operator Precedence", makeLabTable(
-    ["Operators", "Precedence", "Associativity"],
-    [["* / %", "4", "Left"], ["+ -", "3", "Left"], ["< <= > >= == !=", "2", "Left"], ["=", "1", "Right"]],
-  )));
+  renderParserSteps(body);
 }
 
 function renderDfa(body) {
@@ -1510,6 +1825,136 @@ function studioCard(title, content) {
   return card;
 }
 
+function renderSemanticEvaluation(ast) {
+  if (!ast) return makeDrawerCard("SDD Evaluation", "Analyze a syntactically valid RomanC program to annotate its expression tree.");
+
+  const values = new WeakMap();
+  const steps = [];
+  const environment = new Map();
+  const evaluate = (node, scope) => {
+    if (node.type === "Literal") {
+      const value = /^\d+(?:\.\d+)?$/.test(node.value) ? Number(node.value) : null;
+      values.set(node, value);
+      return value;
+    }
+    if (node.type === "Identifier") {
+      const value = scope.has(node.name) ? scope.get(node.name) : null;
+      values.set(node, value);
+      return value;
+    }
+    if (node.type === "ParenthesizedExpression") {
+      const value = evaluate(node.children[0], scope);
+      values.set(node, value);
+      return value;
+    }
+    if (node.type !== "BinaryExpression") return null;
+    const [leftNode, rightNode] = node.children;
+    const left = evaluate(leftNode, scope);
+    const right = evaluate(rightNode, scope);
+    let value = null;
+    if (typeof left === "number" && typeof right === "number") {
+      switch (node.operator) {
+        case "+": value = left + right; break;
+        case "-": value = left - right; break;
+        case "*": value = left * right; break;
+        case "/": value = right === 0 ? null : left / right; break;
+        case "%": value = right === 0 ? null : left % right; break;
+        case "==": value = left === right; break;
+        case "!=": value = left !== right; break;
+        case "<": value = left < right; break;
+        case ">": value = left > right; break;
+        case "<=": value = left <= right; break;
+        case ">=": value = left >= right; break;
+        default: break;
+      }
+    }
+    values.set(node, value);
+    if (value !== null) {
+      steps.push([
+        String(steps.length + 1),
+        String(left) + " " + node.operator + " " + String(right),
+        String(value),
+      ]);
+    }
+    return value;
+  };
+  const visitStatements = (statements, scope) => {
+    for (const statement of statements) {
+      if (statement.type === "VariableDeclaration") {
+        const [identifier, expression] = statement.children;
+        scope.set(identifier.name, evaluate(expression, scope));
+      } else if (statement.type === "Assignment" || statement.type === "AssignmentStatement") {
+        const [identifier, expression] = statement.children;
+        scope.set(identifier.name, evaluate(expression, scope));
+      } else if (statement.type === "OutputStatement" || statement.type === "PrintStatement") {
+        evaluate(statement.children[0], scope);
+      } else if (statement.type === "IfStatement") {
+        const [condition, ...blocks] = statement.children;
+        const result = evaluate(condition, scope);
+        if (typeof result === "boolean") {
+          const selected = result ? blocks[0] : blocks[1];
+          if (selected) visitStatements(selected.children, new Map(scope));
+        } else {
+          for (const block of blocks) visitStatements(block.children, new Map(scope));
+        }
+      } else if (statement.type === "Loop") {
+        const [condition, body, init, update] = statement.children;
+        const loopScope = new Map(scope);
+        if (init) visitStatements([init], loopScope);
+        if (condition) evaluate(condition, loopScope);
+        visitStatements(body.children, loopScope);
+        if (update) visitStatements([update], loopScope);
+      }
+    }
+  };
+  visitStatements(ast.children, environment);
+
+  const treeLines = [];
+  const appendTree = (node, prefix, last) => {
+    const detail = node.name ?? node.operator ?? node.value;
+    let label = node.type + (detail === undefined ? "" : " " + detail);
+    if (values.has(node) && values.get(node) !== null) label += " [dv=" + values.get(node) + "]";
+    treeLines.push(prefix + (prefix ? (last ? "\\-- " : "|-- ") : "") + label);
+    const childPrefix = prefix + (prefix ? (last ? "    " : "|   ") : "");
+    node.children.forEach((child, index) => appendTree(child, childPrefix, index === node.children.length - 1));
+  };
+  appendTree(ast, "", true);
+
+  const content = document.createElement("div");
+  content.append(
+    makeLabSection("Grammar productions", makeDrawerCard(
+      "RomanC expression and declaration rules",
+      "Decl -> adad id = Expr ;\nAssignment -> id = Expr ;\nExpr -> AddExpr CompareTail\nCompareTail -> comparison AddExpr CompareTail | epsilon\nAddExpr -> Term AddTail\nAddTail -> + Term AddTail | - Term AddTail | epsilon\nTerm -> Factor MulTail\nMulTail -> * Factor MulTail | / Factor MulTail | % Factor MulTail | epsilon\nFactor -> number | id | ( Expr )",
+    )),
+    makeLabSection("SDD semantic rules", makeLabTable(["Production", "Synthesized attribute rule"], [
+      ["Factor -> number", "Factor.dv = number.value"],
+      ["Factor -> id", "Factor.dv = lookup(id)"],
+      ["Factor -> ( Expr )", "Factor.dv = Expr.dv"],
+      ["Term -> Factor MulTail", "MulTail.in = Factor.dv; Term.dv = MulTail.out"],
+      ["MulTail -> * Factor MulTail₁", "MulTail₁.in = MulTail.in × Factor.dv"],
+      ["MulTail -> / Factor MulTail₁", "MulTail₁.in = MulTail.in ÷ Factor.dv"],
+      ["MulTail -> epsilon", "MulTail.out = MulTail.in"],
+      ["AddExpr -> Term AddTail", "AddTail.in = Term.dv; AddExpr.dv = AddTail.out"],
+      ["AddTail -> + Term AddTail₁", "AddTail₁.in = AddTail.in + Term.dv"],
+      ["AddTail -> - Term AddTail₁", "AddTail₁.in = AddTail.in - Term.dv"],
+      ["AddTail -> epsilon", "AddTail.out = AddTail.in"],
+      ["CompareTail -> comparison AddExpr CompareTail₁", "CompareTail₁.in = apply(comparison, CompareTail.in, AddExpr.dv)"],
+      ["CompareTail -> epsilon", "CompareTail.out = CompareTail.in"],
+      ["Decl -> adad id = Expr", "bind(id, Expr.dv)"],
+    ])),
+    makeLabSection("Annotated parse tree", makeDrawerCard("Attributes", treeLines.join("\n"), "pre")),
+    makeLabSection("SDD evaluation steps", makeLabTable(
+      ["Step", "Expression", "Computed value"],
+      steps.length ? steps : [["—", "No fully numeric expression could be evaluated.", "—"]],
+    )),
+    makeLabSection("Known declaration values (control flow is not executed)", makeLabTable(
+      ["Variable", "Synthesized value"],
+      [...environment].map(([name, value]) => [name, value === null ? "not statically evaluable" : String(value)]),
+    )),
+  );
+  return content;
+}
+
 function openStudioScreen(view, title) {
   const modal = $("screen-modal");
   const body = $("screen-modal-body");
@@ -1530,6 +1975,7 @@ function openStudioScreen(view, title) {
       if (svg) diagram.append(svg.cloneNode(true));
     }
     body.append(studioCard("Visual AST", diagram));
+    renderParserSteps(body);
   } else if (view === "tokens") {
     const tokens = scan(source.value).filter(({ kind }) => kind !== "space" && kind !== "comment");
     const rows = tokens.map(({ offset, kind, value }) => {
@@ -1539,11 +1985,16 @@ function openStudioScreen(view, title) {
     const table = makeLabTable(["Location", "Token Type", "Value"], rows);
     table.classList.add("studio-table");
     body.append(studioCard("Token Stream", table));
+    const dfa = document.createElement("div");
+    dfa.className = "drawer-diagram";
+    dfa.append(buildDfaSvg());
+    body.append(studioCard("Lexical DFA", dfa));
   } else if (view === "symbols") {
     const rows = lastSymbols.map(({ name, type, scope, status }) => [name, type, scope, status]);
     const table = makeLabTable(["Name", "Type", "Scope", "Status"], rows);
     table.classList.add("studio-table");
     body.append(studioCard("Symbol Table", table));
+    body.append(studioCard("Semantic Analyzer · SDD", renderSemanticEvaluation(lastAst)));
   } else if (view === "intermediate") {
     const content = document.createElement("div");
     content.className = "icg-modal-content";
@@ -1968,23 +2419,23 @@ function makeIcgSvgElement(name, attributes = {}) {
   return element;
 }
 
-function renderIcgNode(svg, node, x, y, secondary = "") {
-  const width = 160;
+function renderIcgNode(svg, node, x, y, secondary = "", shared = false) {
+  const width = 190;
   const height = 54;
   const group = makeIcgSvgElement("g");
   const rect = makeIcgSvgElement("rect", {
-    x, y, width, height, rx: 4, fill: "var(--panel)", stroke: "var(--accent)", "stroke-width": 1.5,
+    x, y, width, height, rx: 4, fill: "var(--panel)", stroke: "var(--accent)", "stroke-width": shared ? 2.5 : 1.5,
   });
   const title = makeIcgSvgElement("title");
   title.textContent = node.id + ": " + (node.label ?? node.op);
   const primary = makeIcgSvgElement("text", {
     x: x + width / 2, y: y + 22, "text-anchor": "middle", fill: "var(--text)", "font-size": 11, "font-weight": 600,
   });
-  primary.textContent = node.id + " · " + (node.label ?? node.op).slice(0, 17);
+  primary.textContent = node.id + " · " + (node.label ?? node.op);
   const detail = makeIcgSvgElement("text", {
     x: x + width / 2, y: y + 41, "text-anchor": "middle", fill: "var(--muted)", "font-size": 10,
   });
-  detail.textContent = secondary.slice(0, 23);
+  detail.textContent = secondary;
   group.append(rect, title, primary, detail);
   svg.append(group);
   return { width, height };
@@ -1993,7 +2444,7 @@ function renderIcgNode(svg, node, x, y, secondary = "") {
 function renderPointerAstSvg(root) {
   const gapX = 22;
   const gapY = 48;
-  const nodeWidth = 160;
+  const nodeWidth = 190;
   const nodeHeight = 54;
   const layout = (node) => {
     const children = node.children.map(layout);
@@ -2059,14 +2510,14 @@ function renderDagSvg(dag) {
   }
   const maxRank = Math.max(...layers.keys());
   const maxLayerSize = Math.max(...[...layers.values()].map((layer) => layer.length));
-  const width = Math.max(360, maxLayerSize * 182 + 36);
+  const width = Math.max(360, maxLayerSize * 212 + 36);
   const height = (maxRank + 1) * 100 + 36;
   const positions = new Map();
   for (const [rank, layer] of layers) {
-    const layerWidth = layer.length * 182 - 22;
+    const layerWidth = layer.length * 212 - 22;
     const startX = (width - layerWidth) / 2;
     layer.forEach((node, index) => positions.set(node.id, {
-      x: startX + index * 182,
+      x: startX + index * 212,
       y: 18 + (maxRank - rank) * 100,
     }));
   }
@@ -2083,9 +2534,9 @@ function renderDagSvg(dag) {
       const from = positions.get(node.id);
       const to = positions.get(childId);
       const offset = node.left === node.right ? pointer === "left" ? -12 : 12 : 0;
-      const startX = from.x + 80;
+      const startX = from.x + 95;
       const startY = from.y + 54;
-      const endX = to.x + 80;
+      const endX = to.x + 95;
       const endY = to.y;
       const curve = "M" + startX + " " + startY + " C" + (startX + offset) + " " + (startY + 28) + " " + (endX + offset) + " " + (endY - 28) + " " + endX + " " + endY;
       svg.append(makeIcgSvgElement("path", {
@@ -2096,13 +2547,35 @@ function renderDagSvg(dag) {
       svg.append(label);
     }
   }
+  const incoming = new Map();
+  for (const node of dag.nodes) {
+    for (const childId of [node.left, node.right]) {
+      if (childId) incoming.set(childId, (incoming.get(childId) ?? 0) + 1);
+    }
+  }
   for (const node of dag.nodes) {
     const position = positions.get(node.id);
-    renderIcgNode(svg, { ...node, label: node.op }, position.x, position.y, node.labels.join(", ") || "shared operand");
+    const shared = (incoming.get(node.id) ?? 0) > 1 || node.labels.length > 1;
+    const detail = node.labels.join(", ") || (shared ? "shared node" : "operand");
+    renderIcgNode(svg, { ...node, label: node.op }, position.x, position.y, detail, shared);
   }
   return svg;
 }
 renderDagSvg.markerNumber = 0;
+
+function isValidDag(dag) {
+  if (!dag?.nodes?.length) return false;
+  const hasExpression = dag.nodes.some((node) => node.left !== null || node.right !== null);
+  if (!hasExpression) return false;
+  const incoming = new Map();
+  for (const node of dag.nodes) {
+    for (const childId of [node.left, node.right]) {
+      if (!childId) continue;
+      incoming.set(childId, (incoming.get(childId) ?? 0) + 1);
+    }
+  }
+  return [...incoming.values()].some((count) => count > 1) || dag.nodes.some((node) => node.labels.length > 1);
+}
 
 function renderIcgRepresentation(target, view) {
   const section = document.createElement("section");
@@ -2142,27 +2615,38 @@ function renderIcgRepresentation(target, view) {
     section.append(heading, description);
     if (!icgRepresentations.ast) showPlaceholder();
     else {
-      const rows = icgRepresentations.ast.nodes.map((node) => [node.id, node.label, node.left ?? "-", node.right ?? "-", node.child ?? "-", node.next ?? "-"]);
-      const table = makeLabTable(["Node ID", "Operator / label", "Left", "Right", "Child", "Next"], rows);
-      table.classList.add("icg-table");
+      const toolbar = document.createElement("div");
+      toolbar.className = "icg-graph-toolbar";
+      const fitButton = document.createElement("button");
+      fitButton.type = "button";
+      fitButton.textContent = "Fit to Screen";
+      fitButton.setAttribute("aria-pressed", "true");
       const graph = document.createElement("div");
-      graph.className = "icg-graph";
+      graph.className = "icg-graph icg-ast-fit";
+      fitButton.addEventListener("click", () => {
+        const fitted = graph.classList.toggle("icg-ast-fit");
+        fitButton.setAttribute("aria-pressed", String(fitted));
+      });
+      toolbar.append(fitButton);
       graph.append(renderPointerAstSvg(icgRepresentations.ast.root));
-      section.append(table, graph);
+      section.append(toolbar, graph);
     }
   } else {
-    description.textContent = "Identical expression nodes are interned once; incoming edges and attached variable/output labels show reuse.";
+    description.textContent = "Identical expression nodes are interned once; highlighted nodes show shared sub-expressions.";
     section.append(heading, description);
     if (!icgRepresentations.dag) showPlaceholder();
-    else {
+    else if (!isValidDag(icgRepresentations.dag)) {
+      const note = document.createElement("p");
+      note.className = "icg-placeholder icg-dag-empty";
+      note.textContent = "No DAG generated because there are no repeated/shared sub-expressions in this code (no repetition found).";
+      section.append(note);
+    } else {
       const rows = icgRepresentations.dag.nodes.map((node) => [node.id, node.op, node.left ?? "-", node.right ?? "-", node.labels.join(", ") || "-"]);
-      const table = makeLabTable(["Node ID", "Op", "Left", "Right", "Attached labels / variables"], rows.length ? rows : [["-", "No expressions", "-", "-", "-"]]);
+      const table = makeLabTable(["Node ID", "Op", "Left", "Right", "Attached labels / variables"], rows);
       table.classList.add("icg-table");
       const graph = document.createElement("div");
       graph.className = "icg-graph";
-      const svg = renderDagSvg(icgRepresentations.dag);
-      if (svg) graph.append(svg);
-      else graph.textContent = "No expression nodes to display.";
+      graph.append(renderDagSvg(icgRepresentations.dag));
       section.append(table, graph);
     }
   }
