@@ -68,6 +68,8 @@ let panels = { ...emptyPanels };
 let activeTab = "output";
 let activeIcgView = "tac";
 let icgRepresentations = { postfix: null, tac: null, ast: null, dag: null };
+let optimizationFlow = null;
+let extraRepresentations = null;
 let verifiedAst = null;
 let lastAst = null;
 let lastParseInfo = null;
@@ -76,6 +78,7 @@ let lastSymbols = [];
 let editorFontSize = 13;
 let constantFolding = readStorage("romanc-constant-folding", true);
 let debugState = { steps: [], index: 0, env: {}, output: [] };
+let extendedInputReady = false;
 const cppKeywords = {
   adad: "int",
   ashariya: "float",
@@ -112,7 +115,8 @@ const cppKeywords = {
 };
 const keywords = new Set(Object.keys(cppKeywords));
 const builtins = new Set(["likho", "parho"]);
-const pattern = /(?<comment>\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(?<string>"(?:\\[^\r\n]|[^"\\\r\n])*")|(?<number>\d+(?:\.\d+)?)|(?<identifier>[A-Za-z_]\w*)|(?<operator>\+\+|==|!=|<=|>=|&&|\|\||[=+\-*/%<>!])|(?<delimiter>[()[\]{},;])|(?<space>\s+)|(?<invalid>[\s\S])/g;
+const basePattern = /(?<comment>\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(?<string>"(?:\\[^\r\n]|[^"\\\r\n])*")|(?<number>\d+(?:\.\d+)?)|(?<identifier>[A-Za-z_]\w*)|(?<operator>\+\+|==|!=|<=|>=|&&|\|\||[=+\-*/%<>!])|(?<delimiter>[()[\]{},;])|(?<space>\s+)|(?<invalid>[\s\S])/g;
+const pattern = new RegExp(String.raw`(?<character>'(?:\\.|[^'\\\r\n])')|` + basePattern.source, "g");
 
 function scan(text) {
   return Array.from(text.matchAll(pattern), (match) => {
@@ -120,7 +124,7 @@ function scan(text) {
     return {
       value: match[0],
       offset: match.index,
-      kind: kind === "identifier" && (keywords.has(match[0]) || builtins.has(match[0])) ? "keyword" : kind,
+      kind: kind === "character" ? "string" : kind === "invalid" && [".", ":"].includes(match[0]) ? "delimiter" : kind === "identifier" && (keywords.has(match[0]) || builtins.has(match[0])) ? "keyword" : kind,
     };
   });
 }
@@ -259,6 +263,7 @@ function setSemanticAnalysis(status, state) {
 }
 
 function analyzeSemantics(ast) {
+  if (ast.extended) return compileExtended(ast).symbols;
   const entries = [];
   const fail = (node, message) => {
     const error = new Error(message);
@@ -1015,7 +1020,10 @@ function parseTokens(tokens, parser = $("parser").value) {
   lastParserArtifacts = null;
   let result;
   try {
-    if (parser === "Recursive Descent") {
+    if (typeof usesExtendedLanguage === "function" && usesExtendedLanguage(tokens)) {
+      const ast = parseExtended(tokens, trace);
+      result = { ast, metrics: { steps: trace.length, states: 0, calls: 0, mode: "Extended language · shared recursive parser" } };
+    } else if (parser === "Recursive Descent") {
       result = { ast: parseTokensRecursiveDescent(tokens, trace), trace, metrics: { steps: trace.length, states: 0, calls: trace.filter((row) => row[3].startsWith("enter ")).length, mode: "recursive call stack" } };
     } else if (parser === "LL(1)") {
       result = parseTokensLL1(tokens, createRomanGrammar(), trace);
@@ -1025,6 +1033,7 @@ function parseTokens(tokens, parser = $("parser").value) {
       result = parseTokensLR(tokens, createRomanGrammar(), parser, trace);
     }
     lastParseInfo = { parser, ...result.metrics, trace, artifacts: result.artifacts ?? lastParserArtifacts };
+    if (!result.ast.extended) result.ast.concreteTree = buildConcreteTree(tokens, createRomanGrammar());
     return result.ast;
   } catch (error) {
     lastParseInfo = { parser, steps: trace.length, states: error.states ?? 0, calls: 0, mode: parser, trace, error, artifacts: lastParserArtifacts };
@@ -1826,6 +1835,24 @@ function studioCard(title, content) {
 }
 
 function renderSemanticEvaluation(ast) {
+  if (ast?.extended) {
+    const content = document.createElement("div");
+    const graph = document.createElement("div");
+    graph.className = "icg-graph";
+    graph.append(renderPointerAstSvg(buildExtraRepresentations(ast, []).annotated));
+    content.append(
+      makeLabSection("Annotated AST", graph),
+      makeLabSection("Semantic rules", makeLabTable(["Construct", "Check"], [
+        ["Declaration", "Resolve type and bind name in the current scope"],
+        ["Assignment", "Resolve target and check type and const qualification"],
+        ["Function call", "Check parameter count and types"],
+        ["Return", "Check the declared return type"],
+        ["Break / continue", "Resolve enclosing control-flow target"],
+        ["Goto", "Resolve label within the function"]
+      ]))
+    );
+    return content;
+  }
   if (!ast) return makeDrawerCard("SDD Evaluation", "Analyze a syntactically valid RomanC program to annotate its expression tree.");
 
   const values = new WeakMap();
@@ -2005,6 +2032,7 @@ function openStudioScreen(view, title) {
     const table = makeLabTable(["#", "Instruction"], lines);
     table.classList.add("studio-table");
     body.append(studioCard(title, table));
+    if (view === "optimized" && optimizationFlow) body.append(studioCard("Loop optimization analysis", renderControlFlow(optimizationFlow)));
   } else {
     const pre = document.createElement("pre");
     pre.className = "studio-code";
@@ -2135,6 +2163,7 @@ function toggleDrawer(screen) {
 }
 
 function literalOperand(node) {
+  if (node.value === "sach" || node.value === "jhoot") return { kind: "literal", value: node.value === "sach" };
   if (node.value.startsWith('"')) return { kind: "literal", value: JSON.parse(node.value) };
   return { kind: "literal", value: Number(node.value) };
 }
@@ -2146,6 +2175,7 @@ function displayOperand(operand) {
 }
 
 function generateIntermediateCode(ast) {
+  if (ast.extended) return compileExtended(ast).instructions;
   const instructions = [];
   let temporary = 0;
   let label = 0;
@@ -2229,6 +2259,11 @@ function renderIntermediateCode(instructions) {
     if (instruction.type === "call") return "call " + instruction.name + ", " + instruction.count;
     if (instruction.type === "ifFalse") return "ifFalse " + displayOperand(instruction.condition) + " goto " + instruction.label;
     if (instruction.type === "goto") return "goto " + instruction.label;
+    if (instruction.type === "invoke") return instruction.result + " = call " + instruction.name + "(" + instruction.args.map(displayOperand).join(", ") + ")";
+    if (instruction.type === "return") return "return " + displayOperand(instruction.value);
+    if (instruction.type === "input") return "input " + instruction.target;
+    if (instruction.type === "staticGuard") return "staticGuard " + instruction.target + " goto " + instruction.label;
+    if (instruction.type === "halt") return "halt";
     return instruction.label + ":";
   }).join("\n") || "No instructions generated.";
 }
@@ -2238,10 +2273,13 @@ const icgViewLabels = {
   tac: "Three-Address Code",
   ast: "AST with Pointers",
   dag: "Directed Acyclic Graph",
+  quad: "Quadruples", triple: "Triples", patch: "Backpatching",
+  "parse-tree": "Parse Tree", annotated: "Annotated AST / SDD",
 };
 
 // Postfix writes operands before operators and emits branch targets as separate lines.
 function generatePostfixNotation(ast) {
+  if (ast.extended) return generateExtendedPostfix(generateIntermediateCode(ast));
   const lines = [];
   let label = 0;
   const nextLabel = () => "L" + ++label;
@@ -2295,6 +2333,133 @@ function describeIcgAstNode(node) {
   return node.type;
 }
 
+function buildConcreteTree(tokens, grammar) {
+  const table = new Map(Array.from(grammar.nonterminals, symbol => [symbol, new Map()]));
+  for (const rule of grammar.rules) {
+    const first = grammar.firstSequence(rule.rhs);
+    const lookaheads = new Set(first.result);
+    if (first.nullable) for (const token of grammar.follow.get(rule.lhs)) lookaheads.add(token);
+    for (const token of lookaheads) table.get(rule.lhs).set(token, rule);
+  }
+  let position = 0;
+  const expand = symbol => {
+    if (!grammar.nonterminals.has(symbol)) {
+      const token = tokens[position++];
+      return { label: token?.value ?? symbol, children: [] };
+    }
+    const rule = table.get(symbol)?.get(parserTokenSymbol(tokens[position]));
+    if (!rule) return { label: symbol, children: [] };
+    return { label: symbol, children: rule.rhs.length ? rule.rhs.map(expand) : [{ label: "epsilon", children: [] }] };
+  };
+  return expand("Program");
+}
+
+// Resolve forward and backward branch targets using pending instruction lists.
+function backpatchBranches(code) {
+  const addresses = new Map(), pending = new Map(), rows = [], patched = code.map(i => ({ ...i }));
+  const resolve = (index, label, address) => {
+    patched[index].targetAddress = address;
+    rows.push([String(index), label, String(address)]);
+  };
+  code.forEach((instruction, index) => {
+    if (instruction.type === "label") {
+      addresses.set(instruction.label, index);
+      for (const jump of pending.get(instruction.label) ?? []) resolve(jump, instruction.label, index);
+      pending.delete(instruction.label);
+    } else if (["goto", "ifFalse", "staticGuard"].includes(instruction.type)) {
+      if (addresses.has(instruction.label)) resolve(index, instruction.label, addresses.get(instruction.label));
+      else pending.set(instruction.label, [...(pending.get(instruction.label) ?? []), index]);
+    }
+  });
+  for (const [label, indices] of pending) for (const index of indices) rows.push([String(index), label, "Unresolved"]);
+  rows.sort((a, b) => Number(a[0]) - Number(b[0]));
+  return { code: patched, rows, unresolved: pending };
+}
+
+function buildExtraRepresentations(ast, code) {
+  let next = 0;
+  const attributes = new WeakMap(), environment = new Map();
+  const synthesize = node => {
+    if (node.type === "Literal") {
+      const value = node.value.startsWith("'") ? node.value : literalOperand(node).value;
+      attributes.set(node, "value=" + String(value)); return value;
+    }
+    if (node.type === "Identifier") {
+      const value = environment.get(node.name);
+      if (value !== undefined) attributes.set(node, "value=" + String(value));
+      return value;
+    }
+    if (node.type === "ParenthesizedExpression") return synthesize(node.children[0]);
+    if (node.type === "BinaryExpression") {
+      const a = synthesize(node.children[0]), b = synthesize(node.children[1]);
+      if (typeof a !== "number" || typeof b !== "number") return undefined;
+      let value;
+      switch (node.operator) {
+        case "+": value = a + b; break; case "-": value = a - b; break;
+        case "*": value = a * b; break; case "/": if (b !== 0) value = a / b; break;
+        case "%": if (b !== 0) value = a % b; break; case "==": value = a === b; break;
+        case "!=": value = a !== b; break; case "<": value = a < b; break;
+        case ">": value = a > b; break; case "<=": value = a <= b; break; case ">=": value = a >= b; break;
+      }
+      if (value !== undefined) attributes.set(node, "value=" + String(value));
+      return value;
+    }
+    if (node.type === "VariableDeclaration" || node.type === "Assignment") {
+      const [id, expression] = node.children;
+      const value = synthesize(expression);
+      if (id.type === "Identifier") environment.set(id.name, value);
+      return undefined;
+    }
+    if (["Loop", "DoLoop", "IfStatement", "SwitchStatement", "FunctionDefinition"].includes(node.type)) {
+      const saved = new Map(environment);
+      environment.clear();
+      node.children.forEach(synthesize);
+      environment.clear();
+      // Control flow may modify any visible variable.
+      for (const key of saved.keys()) environment.set(key, undefined);
+      return undefined;
+    }
+    node.children.forEach(synthesize);
+    return undefined;
+  };
+  synthesize(ast);
+  const pointerTree = (node, annotated = false) => {
+    const detail = node.name ?? node.operator ?? node.value ?? node.label ?? "";
+    let label = annotated ? node.type + (detail !== "" ? " " + detail : "") : String(node.label);
+    if (annotated && node.dataType) label += " [type=" + node.dataType + "]";
+    if (annotated && attributes.has(node)) label += " [" + attributes.get(node) + "]";
+    const children = node.children.map(child => pointerTree(child, annotated));
+    return { id: "n" + ++next, label, children, edgeLabels: children.map((_, i) => annotated ? astEdgeLabel(node, i) ?? "child" : "") };
+  };
+  const quad = [], triple = [], references = new Map();
+  const operand = value => value.kind === "symbol" && references.has(value.value)
+    ? "(" + references.get(value.value) + ")" : displayOperand(value);
+  code.forEach((i, index) => {
+    let op = i.type, a = "", b = "", result = "", ta, tb;
+    if (i.type === "binary") {
+      op = i.operator; a = displayOperand(i.left); b = displayOperand(i.right); result = i.result;
+      ta = operand(i.left); tb = operand(i.right);
+      references.set(i.result, index);
+    } else if (i.type === "assign") {
+      op = "="; a = displayOperand(i.value); result = i.target;
+      ta = i.target; tb = operand(i.value);
+    } else if (i.type === "ifFalse") {
+      op = "ifFalse"; a = displayOperand(i.condition); result = i.label;
+      ta = operand(i.condition); tb = i.label;
+    } else if (i.type === "goto" || i.type === "label") result = i.label;
+    else if (i.type === "param" || i.type === "return") { a = displayOperand(i.value); ta = operand(i.value); }
+    else if (i.type === "invoke") {
+      a = i.name; b = i.args.map(displayOperand).join(", "); result = i.result;
+      ta = i.name; tb = i.args.map(operand).join(", "); references.set(i.result, index);
+    } else if (i.type === "call") { a = i.name; b = String(i.count); }
+    else if (i.type === "input" || i.type === "staticGuard") { a = i.target; result = i.label ?? ""; }
+    quad.push([String(index), op, a, b, result]);
+    triple.push([String(index), op, ta ?? (a || result), tb ?? b]);
+  });
+  const patch = backpatchBranches(code).rows;
+  return { quad, triple, patch, "parse-tree": pointerTree(ast.concreteTree ?? { label: "Program", children: [] }), annotated: pointerTree(ast, true) };
+}
+
 function astEdgeLabel(node, index) {
   if (node.type === "Loop") return ["condition", "body", "initializer", "update"][index];
   if (node.type === "IfStatement") return ["condition", "then", "else"][index] ?? "child";
@@ -2344,6 +2509,7 @@ function generatePointerAst(ast) {
 
 // DAG interning reuses structurally identical expressions and accumulates attached labels.
 function generateExpressionDag(ast) {
+  if (ast.extended) return generateExtendedDag(generateIntermediateCode(ast));
   const nodes = [];
   const interned = new Map();
   const versions = new Map();
@@ -2590,7 +2756,21 @@ function renderIcgRepresentation(target, view) {
     message.textContent = "Compile a verified program to generate this representation.";
     section.append(message);
   };
-  if (view === "postfix") {
+  if (["quad", "triple", "patch", "parse-tree", "annotated"].includes(view)) {
+    section.append(heading, description);
+    description.textContent = "Derived from the last compiled program.";
+    if (!extraRepresentations) showPlaceholder();
+    else if (view === "parse-tree" || view === "annotated") {
+      const graph = document.createElement("div");
+      graph.className = "icg-graph";
+      graph.append(renderPointerAstSvg(extraRepresentations[view]));
+      section.append(graph);
+    } else {
+      const headers = view === "quad" ? ["#", "Operator", "Arg 1", "Arg 2", "Result"] :
+        view === "triple" ? ["#", "Operator", "Arg 1", "Arg 2"] : ["Instruction", "Pending target", "Resolved address"];
+      section.append(makeLabTable(headers, extraRepresentations[view]));
+    }
+  } else if (view === "postfix") {
     description.textContent = "Operands come first; operators follow. Conditional branches are shown as explicit jumps and labels.";
     section.append(heading, description);
     if (icgRepresentations.postfix === null) showPlaceholder();
@@ -2660,7 +2840,160 @@ function renderIcgView() {
   renderIcgRepresentation($("icg-view-content"), activeIcgView);
 }
 
+function analyzeControlFlow(instructions) {
+  const leaders = new Set(instructions.length ? [0] : []);
+  const labels = new Map();
+  instructions.forEach((instruction, index) => {
+    if (instruction.type === "label") { labels.set(instruction.label, index); leaders.add(index); }
+    if (["goto", "ifFalse", "staticGuard", "halt", "return"].includes(instruction.type) && index + 1 < instructions.length) leaders.add(index + 1);
+  });
+  for (const instruction of instructions) {
+    if (["goto", "ifFalse", "staticGuard"].includes(instruction.type) && !labels.has(instruction.label)) throw new Error("Unknown jump target " + instruction.label);
+  }
+  const starts = [...leaders].sort((a, b) => a - b);
+  const blocks = starts.map((start, index) => ({ id: "B" + (index + 1), start, end: (starts[index + 1] ?? instructions.length) - 1, successors: [], predecessors: [] }));
+  const blockAt = new Map(blocks.map(block => [block.start, block]));
+  blocks.forEach((block, index) => {
+    const last = instructions[block.end];
+    const add = target => {
+      if (!target || block.successors.includes(target.id)) return;
+      block.successors.push(target.id);
+      target.predecessors.push(block.id);
+    };
+    if (["goto", "ifFalse", "staticGuard"].includes(last.type)) add(blockAt.get(labels.get(last.label)));
+    if (!["goto", "halt", "return"].includes(last.type)) add(blocks[index + 1]);
+  });
+  const byId = new Map(blocks.map(block => [block.id, block]));
+  const reachable = new Set();
+  const visit = id => { if (reachable.has(id)) return; reachable.add(id); byId.get(id).successors.forEach(visit); };
+  if (blocks.length) visit(blocks[0].id);
+  const dominators = new Map(blocks.map(block => [block.id, new Set(block === blocks[0] ? [block.id] : reachable)]));
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const block of blocks.slice(1).filter(b => reachable.has(b.id))) {
+      const predecessors = block.predecessors.filter(id => reachable.has(id));
+      const next = new Set([block.id, ...[...reachable].filter(id => predecessors.length && predecessors.every(p => dominators.get(p).has(id)))]);
+      if ([...next].some(id => !dominators.get(block.id).has(id)) || next.size !== dominators.get(block.id).size) { dominators.set(block.id, next); changed = true; }
+    }
+  }
+  const backEdges = [];
+  const loops = [];
+  for (const block of blocks.filter(b => reachable.has(b.id))) for (const target of block.successors) {
+    if (!dominators.get(block.id).has(target)) continue;
+    backEdges.push([block.id, target]);
+    const members = new Set([target, block.id]);
+    const pending = block.id === target ? [] : [block.id];
+    while (pending.length) for (const pred of byId.get(pending.pop()).predecessors) {
+      if (!reachable.has(pred) || members.has(pred)) continue;
+      members.add(pred); pending.push(pred);
+    }
+    loops.push({ header: target, latch: block.id, blocks: [...members] });
+  }
+  const colors = new Map();
+  const cycleEdges = [];
+  const detect = id => {
+    colors.set(id, 1);
+    for (const next of byId.get(id).successors) {
+      if (colors.get(next) === 1) cycleEdges.push([id, next]);
+      else if (!colors.has(next)) detect(next);
+    }
+    colors.set(id, 2);
+  };
+  for (const block of blocks) if (!colors.has(block.id)) detect(block.id);
+  return { blocks, reachable, dominators, backEdges, loops, cycleEdges };
+}
+
+function renderControlFlow(instructions) {
+  const flow = analyzeControlFlow(instructions);
+  const content = document.createElement("div");
+  content.append(makeLabSection("Leaders", makeLabTable(["Instruction", "Reason"], flow.blocks.map(b => [String(b.start + 1), b.start === 0 ? "Entry" : instructions[b.start].type === "label" ? "Jump target" : "After branch"]))));
+  content.append(makeLabSection("Basic blocks", makeLabTable(["Block", "Instructions", "Predecessors", "Successors"], flow.blocks.map(b => [b.id, (b.start + 1) + "–" + (b.end + 1), b.predecessors.join(", ") || "—", b.successors.join(", ") || "—"]))));
+  content.append(makeLabSection("Control-flow graph (CFG / PFG)", makeLabTable(["Block", "Outgoing edges"], flow.blocks.map(b => [b.id, b.successors.join(", ") || "Exit"]))));
+  if (flow.blocks.length) {
+    const width = 240 + flow.blocks.length * 14;
+    const height = flow.blocks.length * 88 + 20;
+    const svg = makeIcgSvgElement("svg", { viewBox: "0 0 " + width + " " + height, width, height, role: "img", "aria-label": "Control-flow graph" });
+    const markerId = "flow-arrow-" + (++renderDagSvg.markerNumber);
+    const defs = makeIcgSvgElement("defs");
+    const marker = makeIcgSvgElement("marker", { id: markerId, markerWidth: 8, markerHeight: 8, refX: 7, refY: 4, orient: "auto" });
+    marker.append(makeIcgSvgElement("path", { d: "M0 0 L8 4 L0 8 Z", fill: "var(--accent)" }));
+    defs.append(marker); svg.append(defs);
+    const positions = new Map(flow.blocks.map((b, index) => [b.id, 12 + index * 88]));
+    let lane = 0;
+    for (const block of flow.blocks) for (const target of block.successors) {
+      const y = positions.get(block.id), end = positions.get(target);
+      const x = 210 + (lane++ % flow.blocks.length) * 14;
+      const d = end === y + 88 ? "M100 " + (y + 48) + " V" + end :
+        "M190 " + (y + 24) + " H" + x + " V" + (end + 24) + " H190";
+      svg.append(makeIcgSvgElement("path", { d, fill: "none", stroke: "var(--accent)", "stroke-width": 1.5, "marker-end": "url(#" + markerId + ")" }));
+    }
+    for (const block of flow.blocks) {
+      const y = positions.get(block.id);
+      svg.append(makeIcgSvgElement("rect", { x: 10, y, width: 180, height: 48, rx: 5, fill: "var(--panel)", stroke: "var(--accent)" }));
+      const label = makeIcgSvgElement("text", { x: 100, y: y + 28, "text-anchor": "middle", fill: "var(--text)", "font-size": 13 });
+      label.textContent = block.id + " (" + (block.start + 1) + "-" + (block.end + 1) + ")"; svg.append(label);
+    }
+    const graph = document.createElement("div"); graph.className = "icg-graph"; graph.append(svg);
+    content.append(makeLabSection("Control-flow graph", graph));
+  }
+  content.append(makeLabSection("Control-flow analysis", makeLabTable(["Analysis", "Result"], [
+    ["Cycles", flow.cycleEdges.map(e => e.join(" → ")).join(", ") || "None"],
+    ["Natural loops", flow.loops.map(l => "Header " + l.header + ", latch " + l.latch + ", blocks " + l.blocks.join(", ")).join(" | ") || "None"],
+    ["Dominators", flow.blocks.filter(b => flow.reachable.has(b.id)).map(b => b.id + ": " + [...flow.dominators.get(b.id)].join(", ")).join(" | ") || "None"],
+  ])));
+  return content;
+}
+
+function hoistLoopInvariants(instructions) {
+  const code = instructions.map(i => ({ ...i }));
+  let moved = true;
+  while (moved) {
+    moved = false;
+    const flow = analyzeControlFlow(code);
+    const definitions = new Map();
+    code.forEach((i, index) => {
+      const name = i.type === "binary" ? i.result : i.type === "assign" || i.type === "input" ? i.target : i.type === "invoke" ? i.result : null;
+      if (name) definitions.set(name, [...(definitions.get(name) ?? []), index]);
+    });
+    for (const loop of flow.loops) {
+      const header = flow.blocks.find(b => b.id === loop.header);
+      const outside = header.predecessors.filter(p => !loop.blocks.includes(p));
+      if (outside.length !== 1 || header.start === 0) continue;
+      const pre = flow.blocks.find(b => b.id === outside[0]);
+      if (pre.end !== header.start - 1 || ["goto", "ifFalse", "staticGuard"].includes(code[pre.end].type)) continue;
+      const members = flow.blocks.filter(b => loop.blocks.includes(b.id));
+      if (members.some(b => code.slice(b.start, b.end + 1).some(i => ["invoke", "input", "staticGuard"].includes(i.type)))) continue;
+      for (const block of members) {
+        for (let index = block.start; index <= block.end; index++) {
+          const i = code[index];
+          if (i.type !== "binary" || !["+", "-", "*", "==", "!=", "<", ">", "<=", ">="].includes(i.operator) || definitions.get(i.result)?.length !== 1) continue;
+          const invariant = operand => {
+            if (operand.kind === "literal") return true;
+            const defs = definitions.get(operand.value);
+            if (defs?.length !== 1 || defs[0] >= header.start) return false;
+            const origin = flow.blocks.find(b => b.start <= defs[0] && b.end >= defs[0]);
+            return flow.dominators.get(pre.id)?.has(origin.id);
+          };
+          if (!invariant(i.left) || !invariant(i.right)) continue;
+          code.splice(index, 1);
+          code.splice(header.start, 0, i);
+          moved = true;
+          break;
+        }
+        if (moved) break;
+      }
+      if (moved) break;
+    }
+  }
+  return code;
+}
+
 function optimizeIntermediateCode(instructions) {
+  return hoistLoopInvariants(optimizeLocalConstants(instructions));
+}
+
+function optimizeLocalConstants(instructions) {
   const knownValues = new Map();
   const resolve = (operand) => {
     let value = operand;
@@ -2692,7 +3025,8 @@ function optimizeIntermediateCode(instructions) {
     if (instruction.type === "binary") {
       const left = resolve(instruction.left);
       const right = resolve(instruction.right);
-      const folded = constantFolding ? fold(instruction.operator, left, right) : null;
+      let folded = constantFolding ? fold(instruction.operator, left, right) : null;
+      if (folded !== null && instruction.integral && instruction.operator === "/") folded = Math.trunc(folded);
       if (folded !== null) {
         const value = { kind: "literal", value: folded };
         knownValues.set(instruction.result, value);
@@ -2703,7 +3037,17 @@ function optimizeIntermediateCode(instructions) {
     }
     if (instruction.type === "assign") {
       const value = resolve(instruction.value);
-      knownValues.set(instruction.target, value);
+      let known = value;
+      if (value.kind === "literal" && instruction.dataType) {
+        let converted = value.value;
+        if (instruction.dataType === "mantiqi") converted = Boolean(converted);
+        else if (["adad", "chhota", "lamba", "nishandar", "benishan", "harf"].includes(instruction.dataType)) {
+          converted = Math.trunc(Number(converted));
+          if (instruction.unsigned) converted = converted >>> 0;
+        }
+        known = { kind: "literal", value: converted };
+      }
+      knownValues.set(instruction.target, known.kind === "literal" ? known : { kind: "symbol", value: instruction.target });
       return { ...instruction, value };
     }
     if (instruction.type === "param") return { ...instruction, value: resolve(instruction.value) };
@@ -2712,7 +3056,7 @@ function optimizeIntermediateCode(instructions) {
       knownValues.clear();
       return result;
     }
-    if (instruction.type === "goto" || instruction.type === "label") {
+    if (["goto", "label", "invoke", "return", "halt", "input", "staticGuard"].includes(instruction.type)) {
       knownValues.clear();
     }
     return instruction;
@@ -2749,6 +3093,16 @@ function generateAssembly(instructions) {
       }
     } else if (instruction.type === "goto") {
       output.push("JMP " + instruction.label);
+    } else if (instruction.type === "invoke") {
+      output.push("CALL " + instruction.name + ", " + instruction.args.map(displayOperand).join(", ") + " -> " + instruction.result);
+    } else if (instruction.type === "return") {
+      output.push("RET " + displayOperand(instruction.value));
+    } else if (instruction.type === "input") {
+      output.push("IN " + instruction.target);
+    } else if (instruction.type === "staticGuard") {
+      output.push("STATIC_GUARD " + instruction.target + ", " + instruction.label);
+    } else if (instruction.type === "halt") {
+      output.push("HALT");
     } else {
       output.push(instruction.label + ":");
     }
@@ -2758,12 +3112,15 @@ function generateAssembly(instructions) {
 
 function compileProgram() {
   if (!verifiedAst) return;
+  extendedInputReady = false;
   try {
     debugState = buildDebugTrace(verifiedAst);
   } catch (error) {
     debugState = { steps: [], error: error.message };
   }
   const intermediate = generateIntermediateCode(verifiedAst);
+  optimizationFlow = intermediate;
+  extraRepresentations = buildExtraRepresentations(verifiedAst, intermediate);
   const optimized = optimizeIntermediateCode(intermediate);
   icgRepresentations = {
     postfix: generatePostfixNotation(verifiedAst),
@@ -2789,6 +3146,7 @@ function compileProgram() {
 }
 
 function buildDebugTrace(ast) {
+  if (ast.extended) return runExtended(compileExtended(ast));
   const state = { steps: [], index: 0, env: {}, output: [] };
   const globalScope = { parent: null, values: Object.create(null) };
   const findScope = (scope, name) => {
@@ -2867,7 +3225,25 @@ function buildDebugTrace(ast) {
   return state;
 }
 
+function prepareExtendedInput() {
+  if (!verifiedAst?.extended || extendedInputReady) return true;
+  try {
+    debugState = runExtended(compileExtended(verifiedAst), type => {
+      const value = window.prompt("parho — enter " + type);
+      if (value === null) throw new Error("Input cancelled.");
+      return value;
+    });
+    extendedInputReady = true;
+    return true;
+  } catch (error) {
+    panels.terminal = error.message;
+    switchTab("terminal");
+    return false;
+  }
+}
+
 function stepProgram() {
+  if (!prepareExtendedInput()) return;
   if (!debugState.steps.length) {
     panels.terminal = "No executable statements to step through.";
     switchTab("terminal");
@@ -2895,6 +3271,7 @@ function stepProgram() {
 
 function runProgram() {
   if (!verifiedAst) return;
+  if (!prepareExtendedInput()) return;
   if (debugState.error) {
     panels.terminal = debugState.error;
     switchTab("terminal");

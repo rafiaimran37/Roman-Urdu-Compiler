@@ -15,7 +15,7 @@
   </header>
   <main class="guide-main">
     <section class="guide-intro">
-      <h1>RomanC, at a glance</h1>
+      <h1>RomanC, at a glance</h1><p><a href="words.html">Full reserved-word reference</a></p>
       <p>A compact reference for the language implemented by this compiler: its reserved words, statements, operators, comments, and control flow.</p>
     </section>
 
@@ -93,9 +93,9 @@ likho(total);
 
     <section class="guide-section" aria-labelledby="loops">
       <h2 id="loops">Loop logic</h2>
-      <p class="guide-callout"><strong>Loops are not implemented in the current RomanC parser.</strong> The compiler does not yet reserve a loop keyword, so the example below is planning pseudocode only and will not compile in the IDE.</p>
+      <p class="guide-callout">Use jabtak for a pre-test loop, har for a counted loop, and karo ... jabtak for a post-test loop.</p>
       <p>A typical condition-controlled loop follows four steps: initialize a counter before the loop, check the condition, execute the body while it is true, then update the counter before checking again. If the condition is false at the first check, the body runs zero times.</p>
-      <pre class="guide-code"><code>// Illustrative pseudocode only; jabtak is not a RomanC keyword.
+      <pre class="guide-code"><code>// Executable while loop.
 adad count = 0;
 jabtak (count &lt; 3) {
   likho(count);
@@ -103,7 +103,35 @@ jabtak (count &lt; 3) {
 }
 
 // Expected output: 0, then 1, then 2</code></pre>
-      <p class="guide-note">For a future executable loop, RomanC would need matching changes in every parser, semantic analysis, intermediate-code generation, and runtime/debug stepping. Until then, use repeated statements or conditionals for code the current compiler can analyze.</p>
+      <p class="guide-note">Compile the program and open Code Optimization to inspect leaders, basic blocks, the control-flow graph and detected loops.</p>
+    </section>
+    <section class="guide-section">
+      <h2>Functions and types</h2>
+      <pre class="guide-code"><code>nayanaam lamba Big;
+ginti Color {Red=2, Blue};
+dhancha Point {adad x; adad y;};
+mushtarka Cell {adad a; adad b;};
+adad add(adad a, adad b) { wapas a+b; }
+khali main() {
+  Point p;
+  p.x=add(2,3);
+  mustaqil adad size=hajm(Big);
+  likho(p.x);
+  wapas;
+}</code></pre>
+      <h2>Selection and jumps</h2>
+      <pre class="guide-code"><code>adad x=2;
+chuno(x) {
+  halat 1: likho(1); roko;
+  halat 2: likho(2); roko;
+  aam: likho(0);
+}
+karo { x=x+1; } jabtak(x &lt; 4);
+start: x=x-1;
+agar(x &gt; 0) { jao start; }</code></pre>
+      <p>Use aglay to continue a loop and roko to exit a loop or switch. Use parho(variable); to enter a value when running. A sakin local retains its value between calls. A bahari declaration refers to a global definition in the same program.</p>
+      <h2>Compiler views</h2>
+      <p>After compiling, open Intermediate Code for the parse tree, annotated AST, postfix, TAC, quadruples, triples, backpatch targets and DAG. Open Code Optimization for leaders, basic blocks, CFG, cycles and natural loops.</p>
     </section>
   </main>
 </body>

@@ -80,10 +80,15 @@
                 <span class="icg-category">Linear Form</span>
                 <button type="button" data-icg-view="postfix" aria-pressed="false">Postfix Notation</button>
                 <button type="button" data-icg-view="tac" aria-pressed="true">Three-Address Code</button>
+                <button type="button" data-icg-view="quad" aria-pressed="false">Quadruples</button>
+                <button type="button" data-icg-view="triple" aria-pressed="false">Triples</button>
+                <button type="button" data-icg-view="patch" aria-pressed="false">Backpatching</button>
               </div>
               <div class="icg-tab-group" role="group" aria-label="Tree Form">
                 <span class="icg-category">Tree Form</span>
                 <button type="button" data-icg-view="ast" aria-pressed="false">AST with Pointers</button>
+                <button type="button" data-icg-view="parse-tree" aria-pressed="false">Parse Tree</button>
+                <button type="button" data-icg-view="annotated" aria-pressed="false">Annotated AST / SDD</button>
                 <button type="button" data-icg-view="dag" aria-pressed="false">Directed Acyclic Graph</button>
               </div>
             </div>
@@ -107,5 +112,6 @@
       <div id="screen-modal-body" class="screen-modal-body"></div>
     </div>
   </div>
+  <script src="language.js"></script>
 </body>
 </html>
