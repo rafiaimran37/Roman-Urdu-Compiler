@@ -15,12 +15,15 @@ for (const mode of modes) {
     const ast = parseTokens(tokens, mode);
     analyzeSemantics(ast);
     const ir = optimizeIntermediateCode(generateIntermediateCode(ast));
-    assert.ok(ir.some(i => i.type === "goto"));
+    if (/\b(?:agar|jabtak|har)\b/.test(code)) assert.ok(ir.some(i => i.type === "goto"));
     generateAssembly(ir);
     return buildDebugTrace(ast).steps.map(step => step.output).join("");
   }
   assert.equal(compile(annotateExample(examples[0].source)), "12345");
   assert.equal(compile(annotateExample(examples[1].source)), "15");
+  assert.equal(compile(examples.find((example) => example.name === "Floating-Point (ashariya)").source), "3.25");
+  assert.equal(compile("har (ashariya x = 0.5; x < 2; x = x + 0.5) { likho(x); }"), "0.511.5");
+  assert.throws(() => compile('ashariya price = "cheap";'), /ashariya.*string literal/i);
   assert.equal(compile("adad i=9; har(adad i=0;i<2;i=i+1){adad j=0;jabtak(j<2){likho(j);j=j+1;}} likho(i);"), "01019");
   assert.equal(compile("jabtak(0){likho(1);}"), "");
   assert.throws(() => compile("har(adad i=0;i<1;i=i+1){} likho(i);"), /declar|declared/i);
@@ -48,6 +51,7 @@ likho(result);`;
 const sample = 'adad a = 10; //int a=10\nadad b = 20;\nlikho("agar"); // note';
 const annotated = annotateExample(sample);
 assert.equal(annotated, "adad a = 10; //int a = 10;\nadad b = 20; //int b = 20;\nlikho(\"agar\"); //std::cout << (\"agar\") << '\\n';  // note");
+assert.equal(annotateExample("ashariya price = 2.5;"), "ashariya price = 2.5; //float price = 2.5;");
 assert.equal(annotateExample(annotated), annotated);
 
 const live = code => annotateExample(code, "live");

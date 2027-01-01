@@ -17,7 +17,7 @@ const starterFiles = {
     "",
   ].join("\n"),
   "functions.rc": "// Add reusable RomanC functions here.\n",
-  "grammar.cfg": "Program → Statement*\nStatement → Declaration | Assignment | Conditional | Loop | Output\n",
+  "grammar.cfg": "Program → Statement*\nStatement → Declaration | Assignment | Conditional | Loop | Output\nDeclaration → adad identifier = expression; | ashariya identifier = expression;\n",
 };
 
 function readStorage(key, fallback) {
@@ -281,23 +281,25 @@ function analyzeSemantics(ast) {
     for (const statement of statements) {
       if (statement.type === "VariableDeclaration") {
         const [identifier, initializer] = statement.children;
+        const type = statement.dataType;
         if (scope.symbols.has(identifier.name)) {
           fail(identifier, 'Variable "' + identifier.name + '" is redeclared in the same scope.');
         }
         if (initializer.type === "Literal" && initializer.value.startsWith('"')) {
-          fail(initializer, 'Variable "' + identifier.name + '" of type adad cannot be initialized with a string literal.');
+          fail(initializer, 'Variable "' + identifier.name + '" of type ' + type + ' cannot be initialized with a string literal.');
         }
         checkExpression(initializer, scope);
-        const entry = { name: identifier.name, type: "adad", scope: scope.name, status: "Initialized" };
+        const entry = { name: identifier.name, type, scope: scope.name, status: "Initialized" };
         scope.symbols.set(identifier.name, entry);
         entries.push(entry);
       } else if (statement.type === "Assignment") {
         const [identifier, expression] = statement.children;
-        if (!resolve(scope, identifier.name)) {
+        const entry = resolve(scope, identifier.name);
+        if (!entry) {
           fail(identifier, 'Variable "' + identifier.name + '" is assigned before declaration.');
         }
         if (expression.type === "Literal" && expression.value.startsWith('"')) {
-          fail(expression, 'Variable "' + identifier.name + '" of type adad cannot be assigned a string literal.');
+          fail(expression, 'Variable "' + identifier.name + '" of type ' + entry.type + ' cannot be assigned a string literal.');
         }
         checkExpression(expression, scope);
       } else if (statement.type === "OutputStatement") {
@@ -434,16 +436,16 @@ function parseTokensRecursiveDescent(tokens, trace) {
   const parseStatement = () => {
     const token = current();
     if (!token) fail("Expected a statement");
-    if (token.value === "adad") {
+    if (token.value === "adad" || token.value === "ashariya") {
       enter("parseDeclaration()");
       position += 1;
-      record("match(ADAD)");
-      if (current()?.kind !== "identifier") fail("Expected an identifier after \"adad\"");
+      record("match(" + token.value.toUpperCase() + ")");
+      if (current()?.kind !== "identifier") fail("Expected an identifier after " + JSON.stringify(token.value));
       const identifier = tokens[position++];
       take("=");
       const expression = parseExpression();
       take(";");
-      const result = node("VariableDeclaration", { offset: token.offset }, [
+      const result = node("VariableDeclaration", { offset: token.offset, dataType: token.value }, [
         node("Identifier", { name: identifier.value, offset: identifier.offset }), expression,
       ]);
       leave();
@@ -533,7 +535,7 @@ function parseLoop(token, peek, fail, take, parseStatement, parseExpression, par
   const counted = token.value === "har";
   let init, update;
   if (counted) {
-    if (peek()?.value !== "adad") fail("Expected adad in har initializer");
+    if (peek()?.value !== "adad" && peek()?.value !== "ashariya") fail("Expected a variable declaration in har initializer");
     init = parseStatement();
   }
   const condition = parseExpression();
@@ -565,9 +567,14 @@ function createRomanGrammar() {
     makeAstNode("Loop", { offset: v[0].offset }, [v[3], v[7], v[2], v[5]]));
   add("Statement", ["IfStmt"], ([statement]) => statement);
   add("Statement", ["Output"], ([statement]) => statement);
-  add("Decl", ["adad", "$ID", "=", "Expr", ";"], (values) => makeAstNode("VariableDeclaration", { offset: values[0].offset }, [
-    makeAstNode("Identifier", { name: values[1].value, offset: values[1].offset }), values[3],
-  ]));
+  for (const dataType of ["adad", "ashariya"]) {
+    add("Decl", [dataType, "$ID", "=", "Expr", ";"], (values) => {
+      const declaration = makeAstNode("VariableDeclaration", { offset: values[0].offset, dataType }, [
+        makeAstNode("Identifier", { name: values[1].value, offset: values[1].offset }), values[3],
+      ]);
+      return declaration;
+    });
+  }
   add("Assignment", ["Update", ";"], ([update]) => update);
   add("Update", ["$ID", "UpdateTail"], ([id, tail]) => makeUpdate(id, tail));
   add("UpdateTail", ["=", "Expr"], ([, expr]) => expr);
@@ -956,14 +963,14 @@ function parseTokensOperatorPrecedence(tokens, trace) {
     const token = tokens[position];
     if (!token) parserError(tokens, position, "Expected a statement");
     traceRow(trace, "Statement stack", tokens, position, "Read " + token.value + " statement");
-    if (token.value === "adad") {
+    if (token.value === "adad" || token.value === "ashariya") {
       position += 1;
       const identifier = tokens[position++];
       if (identifier?.kind !== "identifier") parserError(tokens, position - 1, "Expected an identifier");
       take("=");
       const expression = parseExpression();
       take(";");
-      return makeAstNode("VariableDeclaration", { offset: token.offset }, [makeAstNode("Identifier", { name: identifier.value, offset: identifier.offset }), expression]);
+      return makeAstNode("VariableDeclaration", { offset: token.offset, dataType: token.value }, [makeAstNode("Identifier", { name: identifier.value, offset: identifier.offset }), expression]);
     }
     if (token.value === "jabtak" || token.value === "har") {
       return parseLoop(token, () => tokens[position], message => parserError(tokens, position, message), take, parseStatement, parseExpression, parseBlock);
@@ -1242,6 +1249,10 @@ const examplePrograms = [
   {
     name: "Arithmetic & Precedence",
     source: "adad result = 2 + 3 * 4;\nlikho(result);\n",
+  },
+  {
+    name: "Floating-Point (ashariya)",
+    source: "ashariya price = 2.5;\nashariya tax = 0.75;\nashariya total = price + tax;\nlikho(total);\n",
   },
   {
     name: "Nested Conditionals",
@@ -2048,9 +2059,9 @@ function renderDrawer(screen) {
     body.append(
       Object.assign(document.createElement("a"), { href: "words.html", target: "_blank", rel: "noopener", textContent: "All 32 reserved words and built-ins ↗" }),
       makeDrawerCard("Loops", "jabtak (i < 5) { i++; }\nhar (adad i = 0; i < 5; i++) { likho(i); }", "pre"),
-      makeDrawerCard("Keywords", "adad  Declare a numeric variable\nagar  Begin a conditional\nwarna  Alternate conditional branch\nlikho  Print a value", "pre"),
+      makeDrawerCard("Keywords", "adad  Declare an integer variable\nashariya  Declare a floating-point variable\nagar  Begin a conditional\nwarna  Alternate conditional branch\nlikho  Print a value", "pre"),
       makeDrawerCard("Operators", "+  Addition     -  Subtraction\n*  Multiplication     /  Division\n%  Remainder\n==  Equal     !=  Not equal\n<  Less than     >  Greater than\n<=  Less than or equal\n>=  Greater than or equal", "pre"),
-      makeDrawerCard("Grammar", "Declaration: adad <identifier> = <expr>;\nAssignment: <identifier> = <expr>; or <identifier>++;\nConditional: agar (<expr>) { <statements> } warna { <statements> }\nOutput: likho(<expr>);\nExpressions: comparisons, + -, * / %, literals, names, ( <expr> )", "pre"),
+      makeDrawerCard("Grammar", "Declaration: adad|ashariya <identifier> = <expr>;\nAssignment: <identifier> = <expr>; or <identifier>++;\nConditional: agar (<expr>) { <statements> } warna { <statements> }\nOutput: likho(<expr>);\nExpressions: comparisons, + -, * / %, literals, names, ( <expr> )", "pre"),
     );
   } else if (screen === "settings") {
     const fontSetting = document.createElement("label");
@@ -2823,7 +2834,7 @@ function buildDebugTrace(ast) {
         const [identifier, initializer] = statement.children;
         const value = evaluate(initializer, scope);
         scope.values[identifier.name] = value;
-        record("adad " + identifier.name + " = " + String(value), scope);
+        record(statement.dataType + " " + identifier.name + " = " + String(value), scope);
       } else if (statement.type === "Assignment" || statement.type === "AssignmentStatement") {
         const [identifier, expression] = statement.children;
         const value = evaluate(expression, scope);
